@@ -14,12 +14,18 @@ use File::Find;
 #use Data::Dumper;
 use English;
 
-our ($opt_d,$opt_h,$opt_r,$opt_v);
-getopts( "dhrv" );
+our ($opt_d,$opt_h,$opt_n,$opt_r,$opt_v);
+getopts( "dhnrv" ) or die "usage: $0 [-n] [-r] [-v] [DIR...]\n";
+if( $opt_h ) {
+   print "usage: $0 [-n] [-r] [-v] [DIR...]\n";
+   print "  -n  dry-run (no-op; default renames/removes files in DIR or .)\n";
+   print "  -r  recurse into subdirectories\n";
+   print "  -v  verbose filter log\n";
+   exit 0;
+   }
 
 my $mtpdf = 'medtype.pdf';
 my ($q1,$q2) = ("'", '"');
-# push( @ARGV, 'my/ebooks' ) unless scalar @ARGV > 0;  # undefine or empty to allow passing cmdline args (in arg variable)
 
 sub fnmdisp($fnm) {
    $fnm =~ s!\\!/!g;
@@ -254,7 +260,7 @@ my @filters = (
    sub($fn,$) { return $fn . $fn_suffix; },  # #########  MUST BE LAST   !!!
    );
 
-my $destroy = $opt_d;  # true for production, false for no-op verification
+my $destroy = !$opt_n;  # true for production (default), false for -n no-op verification
 my ($rename_file,$remove_file,$mvUndoLog_fnm,$mvUndoLog,$mvCount);
 {
    my $sms_esc = sub ($fn) {
