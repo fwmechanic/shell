@@ -47,6 +47,41 @@ def determine_largest_valid_year(years):
     """
     return max(years, default=None)
 
+EBOOK_SOURCE_EXTS = (".epub", ".azw3", ".azw4", ".mobi", ".chm", ".fb2")
+
+
+def sync_medtype_sibling_sources(directory, old_filename, new_filename):
+    """
+    When a .medtype.pdf is renamed, rename matching source ebook siblings so
+    subsequent `ep` runs do not treat the .medtype.pdf as missing.
+    """
+    old_stem = re.sub(r"\.medtype\.pdf$", "", old_filename, flags=re.IGNORECASE)
+    new_stem = re.sub(r"\.medtype\.pdf$", "", new_filename, flags=re.IGNORECASE)
+    if old_stem == new_stem:
+        return
+
+    search_dir = directory or "."
+    try:
+        entries = os.listdir(search_dir)
+    except OSError:
+        return
+
+    ext_set = set(EBOOK_SOURCE_EXTS)
+    for entry in entries:
+        entry_base, entry_ext = os.path.splitext(entry)
+        if entry_ext.lower() not in ext_set or entry_base != old_stem:
+            continue
+        old_src = os.path.join(directory, entry)
+        new_src = os.path.join(directory, f"{new_stem}{entry_ext}")
+        if not os.path.isfile(old_src) or old_src == new_src:
+            continue
+        if os.path.exists(new_src) and old_src.lower() != new_src.lower():
+            print(f"Skipping sibling rename (target exists): {entry} -> {new_stem}{entry_ext}")
+            continue
+        os.rename(old_src, new_src)
+        print(f"Renamed sibling: {entry} -> {new_stem}{entry_ext}")
+
+
 def rename_file(file_path, largest_year):
     """
     Renames the file to include the largest valid year if necessary.
@@ -67,13 +102,16 @@ def rename_file(file_path, largest_year):
     normalized_filename = f"{base}.pdf"
     normalized_file_path = os.path.join(directory, normalized_filename)
     if file_path != normalized_file_path:
+        if os.path.exists(normalized_file_path) and file_path.lower() != normalized_file_path.lower():
+            print(f"Skipping extension normalization (target exists): {normalized_filename}")
+            return
         os.rename(file_path, normalized_file_path)
         file_path = normalized_file_path
         filename = normalized_filename
         print(f"Renamed for extension normalization: {filename}")
 
-    # Check if a valid year already exists at the end of the filename
-    match = re.search(r"(\d{4})\.(medtype\.)?pdf$", filename, re.IGNORECASE)
+    # Check if a valid year (optionally followed by .MM or .MM.DD) already exists at the end of the filename
+    match = re.search(r"(\d{4})((?:\.\d{2}){0,2}\.(?:medtype\.)?pdf)$", filename, re.IGNORECASE)
     existing_year = int(match.group(1)) if match else None
 
     # Skip renaming if the existing year matches the largest valid year
@@ -82,16 +120,24 @@ def rename_file(file_path, largest_year):
         return
 
     # Construct the new filename
-    if ".medtype" in filename.lower():
-        new_filename = re.sub(r"(\d{4}\.)?medtype\.pdf$", f"{largest_year}.medtype.pdf", filename, flags=re.IGNORECASE)
+    is_medtype = bool(re.search(r"\.medtype\.pdf$", filename, re.IGNORECASE))
+    if match:
+        new_filename = f"{filename[:match.start(1)]}{largest_year}{match.group(2)}"
+    elif is_medtype:
+        new_filename = re.sub(r"medtype\.pdf$", f"{largest_year}.medtype.pdf", filename, flags=re.IGNORECASE)
     else:
-        new_filename = re.sub(r"(\d{4}\.)?pdf$", f"{largest_year}.pdf", filename, flags=re.IGNORECASE)
+        new_filename = re.sub(r"pdf$", f"{largest_year}.pdf", filename, flags=re.IGNORECASE)
 
     # Perform the renaming
     new_file_path = os.path.join(directory, new_filename)
     if file_path != new_file_path:
+        if os.path.exists(new_file_path) and file_path.lower() != new_file_path.lower():
+            print(f"Skipping rename (target exists): {filename} -> {new_filename}")
+            return
         os.rename(file_path, new_file_path)
         print(f"Renamed: {filename} -> {new_filename}")
+        if is_medtype:
+            sync_medtype_sibling_sources(directory, filename, new_filename)
 
 def main(file_paths):
     # Get the current year and calculate the max valid year

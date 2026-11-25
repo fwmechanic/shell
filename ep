@@ -41,7 +41,11 @@ do1file() {
       local sansext="${sanspath%.*}"            # ; echo "sansext=$sansext'"
       local srcfnm="$fnm"                       # ; echo "srcfnm=$srcfnm'"
       local tgtfnm="$fpath$sansext.medtype.pdf" # ; echo "tgtfnm=$tgtfnm'"
-      if ((!force)) && [[ -f "$tgtfnm" && "$tgtfnm" -nt "$srcfnm" ]]; then
+      if [[ -n "$(find "$srcfnm" -maxdepth 0 -newermt "now" -print 2>/dev/null)" ]]; then
+         ((optq!=0)) || echo "touching future srcfnm: $srcfnm"
+         touch "$srcfnm"
+      fi
+      if ((!force)) && [[ -f "$tgtfnm" && ! "$tgtfnm" -ot "$srcfnm" ]]; then
          ((optq!=0)) || echo "skipping: tgtfnm exists '$tgtfnm'"
       else
          local logfnm="$fpath$sansext.log"      # ; echo "logfnm=$logfnm'"

@@ -62,9 +62,9 @@ do1file() (
    # purpose: given a typical ebook archive file (zip, rar) extracted into $sansext, delete non-ebook files and rename ebook files $sansext.ext
    ( cd "$sansext" && excl_nonebook_files ) || die "excl_nonebook_files failed"
    ( cd "$sansext" && mv_calibre_junk ; rm -rf _calibre_junk )
-   # some downloaded archives' files have timestamps newer than "now": touch them
-   ( cd "$sansext" && find . -type f -newer "../$1" -printf 'from the future: %p\n' )
-   ( cd "$sansext" && find . -type f -newer "../$1" -exec touch {} + )
+   # some downloaded archives' files have timestamps newer than the archive or "now": touch them
+   ( cd "$sansext" && find . -type f \( -newer "../$1" -o -newermt "now" \) -printf 'from the future: %p\n' )
+   ( cd "$sansext" && find . -type f \( -newer "../$1" -o -newermt "now" \) -exec touch {} + )
    # move the files that're left back to cwd
    ( cd "$sansext" && find . -type f | while read -r file; do mv "$file" "../$sansext.${file##*.}" ; done )  # https://stackoverflow.com/a/8489394
    mv "$1" "$zfdin/" || die "mv $1 $zfdin/ FAILED" # move input file (which might be a zip file) into "done" dir

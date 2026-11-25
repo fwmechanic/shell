@@ -129,6 +129,9 @@ my @fn_suffix;
 my $fn_suffix;
 my $classToDot; # chars replaced by '.' changes depending on $scans_mode
 
+my $monconv_long  = monconv("([A-Za-z]+)"   , \%t_monlongs );  # replace (publication) Monthname-Yyyy with Yyyy-mm
+my $monconv_short = monconv("([A-Za-z]{3})" , \%t_mons     );  # replace (publication) Mnm-Yyyy with Yyyy-mm
+
 my @filters = (
 
    #------------- preprocessing/init
@@ -170,8 +173,6 @@ my @filters = (
    sub($fn,$) { return $fn =~ s!\.?\-\.?!-!rg; },   # compress ' - ' to '-'
 
    #------------- actual filters
-   monconv("([A-Za-z]+)"   , \%t_monlongs ),  # replace (publication) Monthname-Yyyy with Yyyy-mm
-   monconv("([A-Za-z]{3})" , \%t_mons     ),  # replace (publication) Mnm-Yyyy with Yyyy-mm
 
    # sub ($fn,$) {  # replace LEADING publication Yyyy-mm-dd (or Yyyy.mm.dd) with TRAILING Yyyy.mm[.dd]
    #    my ($yr,_,$mon,$day,$ix) = fn =~ m!^(\d\d\d\d)([\-\.])(\d\d)$2(\d\d)[\-\+\._]?()[A-Z]!;
@@ -233,7 +234,9 @@ my @filters = (
    sub($fn, $dn) {
       my ($nm,$trailYr4) = $fn =~ m!(.+)\.(\d{4})$!;
       if( defined $trailYr4 ) {
-         $nm2trailYr{$nm} //= $trailYr4;
+         if( $fn_suffix eq ".$mtpdf" || !exists $nm2trailYr{$nm} ) {
+            $nm2trailYr{$nm} = $trailYr4;
+            }
          }
       else {
          if( exists $nm2trailYr{$fn} ) {
@@ -245,6 +248,8 @@ my @filters = (
          }
       return $fn;
       },
+   $monconv_long,
+   $monconv_short,
    #------------ un-preprocessing
    sub($fn,$) { return $fn . $fn_suffix; },  # #########  MUST BE LAST   !!!
    );
@@ -376,15 +381,22 @@ for my $fn ( keys %missingTrailYr ) {
       my $yr4 = $nm2trailYr{$fn};
       for my $aref1 ( @{$missingTrailYr{$fn}} ) {
          my ($dn, $suffix) = @{$aref1}[0..1];
-         print( "FixMiss.old=\n", join( '', ($dn, $fn      , $suffix) ), "\n" );
-         print( "FixMiss.new=\n", join( '', ($dn, $fn, $yr4, $suffix) ), "\n" );
+         my $old = $dn . $fn . $suffix;
+         my $new_stem = $monconv_short->($monconv_long->($fn . '.' . $yr4, $dn), $dn);
+         my $new = $dn . $new_stem . $suffix;
+         if( -e $old && !-e $new ) {
+            $rename_file->( $old, $new );
+            }
+         else {
+            print( "FixMiss.blocked ", ms_esc($old), " -> ", ms_esc($new), "\n" );
+            }
          }
       }
    }
 
 print("examined ", scalar @files, " filenames, ", $mvBlocked, " moves blocked\n" );
 if( $mvUndoLog_fnm && $mvUndoLog ) {
-   close( {$mvUndoLog} );
+   close( $mvUndoLog );
    if( $mvCount && $mvCount > 0 ) {
       print( $mvCount, ' files moved, undo instructions in ', $mvUndoLog_fnm, "\n" );
       }
