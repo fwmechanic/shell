@@ -9,6 +9,10 @@ use strict;
 use warnings;
 use feature qw(signatures);
 no warnings "experimental::signatures";
+use Cwd qw(abs_path);
+use File::Basename qw(fileparse);
+use File::Compare qw(compare);
+use File::Spec;
 use Getopt::Std;
 use File::Find;
 #use Data::Dumper;
@@ -25,22 +29,17 @@ if( $opt_h ) {
    }
 
 my $mtpdf = 'medtype.pdf';
-my ($q1,$q2) = ("'", '"');
-
-sub fnmdisp($fnm) {
-   $fnm =~ s!\\!/!g;
-   $fnm =~ s!^([A-Za-z]):/!/$1/!g;
-   if( ($fnm =~ m'[\$\s$q2&!|{}()]') && ($fnm !~ m!$q1!) ) {
-      $fnm = $q1 . $fnm . $q1;
-      }
-   elsif( $fnm =~ m!$q1! ) {
-      $fnm = $q2 . $fnm . $q2;
-      }
-   return $fnm;
-   }
+my $q1 = "'";
+my $windows_paths = $^O =~ /^(?:MSWin32|msys|cygwin)$/;
 
 sub ms_esc($fnm) {
-   return fnmdisp($fnm);
+   if( $windows_paths ) {
+      $fnm =~ s!\\!/!g;
+      $fnm =~ s!^([A-Za-z]):/!/$1/!;
+      }
+   return $fnm if $fnm =~ m!\A[A-Za-z0-9_./-]+\z!;
+   $fnm =~ s/'/'"'"'/g;
+   return "'$fnm'";
    }
 
 ######################  filename discovery
@@ -52,36 +51,48 @@ sub addFiles {
    }
 
 my $stopNm = '.qfno';
-sub scan_glob { # print "\$scan_glob( @_ )\n";
-   for my $dir ( @_ ) {  # print "\$dir = $dir\n";
-      if( -e "$dir/$stopNm" ) {
-         print( "$dir/$stopNm", " found, skipping\n" );
-         }
-      else {
-         addFiles( glob( $dir."/*" ) );
-         }
+sub skip_dir($dir) {
+   my $marker = File::Spec->catfile($dir, $stopNm);
+   return 0 unless -e $marker;
+   print "$marker found, skipping\n";
+   return 1;
+   }
+
+sub scan_directory {
+   for my $dir ( @_ ) {
+      next if skip_dir($dir);
+      opendir(my $entries, $dir) or do {
+         warn "Cannot read directory $dir: $!\n";
+         next;
+         };
+      my @names = sort grep { !/^\./ } readdir($entries);
+      closedir($entries);
+      addFiles( map { File::Spec->catfile($dir, $_) } @names );
       }
    }
 
-sub scan_find { #print "\$scan_find( @_ )\n";
-   find(
-      sub {
-         return if $File::Find::dir =~ m!/\.(?:git|kbackup)!o;
-         if( -e $stopNm ) {
-            print( $File::Find::dir/$stopNm, " found, skipping\n" );
-            return;
+sub scan_find {
+   find({
+      no_chdir => 1,
+      preprocess => sub { sort @_ },
+      wanted => sub {
+         my $path = $File::Find::name;
+         if( -d $path ) {
+            my ($name) = fileparse($path);
+            $File::Find::prune = 1 if $name =~ /^\.(?:git|kbackup)/ || skip_dir($path);
             }
-       # print "DIR: $File::Find::name\n" if -d;
-         addFiles( $File::Find::name );
-         }, @_
-       );
+         else {
+            addFiles($path);
+            }
+         },
+      }, @_);
    }
 
 my @dirs = @ARGV ? @ARGV : (".");
 my %seen;  @dirs = grep { not $seen{$_}++ } @dirs;  # remove dups, which $PATH often contains
 
 print "\@dirs=( @dirs )\n";
-my $ff = $opt_r ? \&scan_find : \&scan_glob;
+my $ff = $opt_r ? \&scan_find : \&scan_directory;
 $ff->( @dirs );
 
 ######################  filename filtering
@@ -128,11 +139,7 @@ sub monconv($pat,$tbl) {
 my $classToDotDflt = '[\s\.,_! ' . $q1 . ']';  # chars replaced by '.'
 my $classToDotScans = $classToDotDflt =~ s![_]!!rg;  # changes depending on $scans_mode
 
-my %nm2trailYr;
-my %missingTrailYr;
-
 my @fn_suffix;
-my $fn_suffix;
 my $classToDot; # chars replaced by '.' changes depending on $scans_mode
 
 my $monconv_long  = monconv("([A-Za-z]+)"   , \%t_monlongs );  # replace (publication) Monthname-Yyyy with Yyyy-mm
@@ -148,7 +155,7 @@ my @filters = (
                        return $fn;  # unchanged
               },
    sub($fn,$) {        $fn =~ s!\.[^.]+$!                (push( @fn_suffix, $& ), '')!re; },  # sv_ext
-   sub($fn,$) {        $fn =~ s!(?:\.medtype|_cropped|)$!(push( @fn_suffix, $& ), '')!re; },  # sv_cropd
+   sub($fn,$) {        $fn =~ s!(?:\.medtype|_cropped|)$!(push( @fn_suffix, $& ), '')!rei; },  # sv_cropd
 
    # convert exo-ASCII chars to punct
    sub($fn,$) { return $fn =~ s!\xe2\x80!-!rg; },
@@ -234,173 +241,213 @@ my @filters = (
    sub($fn,$) { return $fn =~ s!\.downmagaz\.net!!rg; },
    sub($fn,$) { return $fn =~ s!\.nodrm!!rg; },
 
-   #------------ pre-un-preprocessing
-
-   sub($fn,$) { $fn_suffix = join( '' , reverse @fn_suffix ); return $fn },
-   sub($fn, $dn) {
-      my ($nm,$trailYr4) = $fn =~ m!(.+)\.(\d{4})$!;
-      if( defined $trailYr4 ) {
-         if( $fn_suffix eq ".$mtpdf" || !exists $nm2trailYr{$nm} ) {
-            $nm2trailYr{$nm} = $trailYr4;
-            }
-         }
-      else {
-         if( exists $nm2trailYr{$fn} ) {
-            $fn .= '.' . $nm2trailYr{$fn};
-            }
-         else { # defer until post phase (when all possible files are in nm2trailYr)
-            push @{$missingTrailYr{$fn}}, [ $dn, $fn_suffix ]; # save enough bread crumbs to locate the file
-            }
-         }
-      return $fn;
-      },
-   $monconv_long,
-   $monconv_short,
-   #------------ un-preprocessing
-   sub($fn,$) { return $fn . $fn_suffix; },  # #########  MUST BE LAST   !!!
    );
 
-my $destroy = !$opt_n;  # true for production (default), false for -n no-op verification
-my ($rename_file,$remove_file,$mvUndoLog_fnm,$mvUndoLog,$mvCount);
-{
-   my $sms_esc = sub ($fn) {
-      my $mfn = ms_esc($fn);
-      $mfn = ' ' . $mfn unless $mfn =~ m!^[$q1$q2]!o;
-      return $mfn;
-      };
-   my $rm_msg = sub ($fn     ) { print( "removing ", $sms_esc->($fn), "\n" ); };
-   my $mv_msg = sub ($fn,$nfn) { print( "move.now ", $sms_esc->($fn), "\nmove.new ", $sms_esc->($nfn),"\n" ); };
-   if( $destroy ) {
-      my $logDnm = $ENV{"HOME"} or die "HOME not defined?\n";
-      $mvUndoLog_fnm = "$logDnm/qf_mv.log";
-      open( $mvUndoLog, '>>', $mvUndoLog_fnm ) || die;
-      print( {$mvUndoLog} "\n" );
-      # print( 'mvUndoLog_fnm ', $mvUndoLog_fnm, "\n" );
-      $mvCount = 0;
-      $rename_file = sub ($fn,$nfn) { $mv_msg->($fn,$nfn);
-         if( !rename( $fn, $nfn ) || !(-f $nfn) ) {
-            print( STDERR "!!! rename FAILED: $!\n" );
-            }
-         else {
-            print( {$mvUndoLog} 'mv -n ', $sms_esc->($nfn), ' ', $sms_esc->($fn), "\n" );
-            ++$mvCount;
-            }
-         };
-      $remove_file = sub ($fn) { $rm_msg->($fn); unlink($fn) or print( STDERR "!!! unlink FAILED: $!\n" ); }
+sub normalized_stem($fn, $dir, $log) {
+   my $new = $fn;
+   for my $ix ( 0..$#filters ) {
+      my $filtered = $filters[$ix]->($new, $dir);
+      if( $filtered ne $new ) {
+         push @$log, sprintf("old[%2d]=%s", $ix, $new) unless @$log;
+         push @$log, sprintf("new[%2d]=%s", $ix, $filtered);
+         }
+      $new = $filtered;
       }
-   else {
-      $rename_file = $mv_msg;
-      $remove_file = $rm_msg;
-      }
-}
-
-sub humanExtOf($fnm) {
-   return $mtpdf if $fnm =~ m!\Q.$mtpdf\E$!o;
-   return $fnm =~ m!(\.[^.]+)$! ? $1 : '???';
+   return $new;
    }
 
-sub splitfpath($fullnm) {  # print("fnm=",fullnm,"\n");
-   my ($dn,$fn) = $fullnm =~ m "(.+[\\/])([^\\/]+)$";
-   return ('',$fullnm) if ! $fn;
-   return ($dn,$fn);
+sub publication_month($stem, $dir) {
+   return $monconv_short->($monconv_long->($stem, $dir), $dir);
    }
 
-sub processFilenames($fnm) {
-   my ($dn,$fn) = splitfpath( $fnm );     #  print( "d=",$dn,",f=",$fn,"\n" );
-   my $nfn = $fn;                         #  print( "\n","nfn=",$nfn,"\n" );
-   my ($mb,$ix,$oldPrinted) = (0,0,0);
+sub stem_key($stem) {
+   return $windows_paths ? lc($stem) : $stem;
+   }
+
+sub ebook_suffix($suffix) {
+   return $suffix =~ /^\.(?:epub|azw[34]|mobi|chm|fb2)$/i;
+   }
+
+my @candidates;
+my (%seen_file, %years, %groups, %stem_owners);
+for my $path ( @files ) {
+   my ($fn, $dir) = fileparse($path);
+   my $directory = abs_path($dir) // $dir;
+   next if $seen_file{$directory}{$fn}++;
    my @log;
-   for my $filter (@filters) {
-      my $_fn = $filter->( $nfn, $dn );
-      if( 1 && $_fn ne $nfn ) {
-         push( @log, sprintf( "old[%2d]=%s",$ix,$nfn ) ) unless $oldPrinted++;
-         push( @log, sprintf( "new[%2d]=%s",$ix,$_fn ) );
-         }
-      $nfn = $_fn;
-      ++$ix;
-      }                                   #   print( "now=",$fn,"\nnew=",$nfn,"\n" );
-   my $xt;
-   print( join( "\n", @log ), "\n" ) if $opt_v;
-   if( $nfn ne $fn ) {
-      print( join( "\n", @log ), "\n" ) unless $opt_v;
-      $fn  = $dn . $fn ;
-      $nfn = $dn . $nfn;                  #   print( "pnow=",$fn,"\npnew=",$nfn,"\n" );
-      my $fs  = -s $fn ;
-      my $nfs = -s $nfn;
-      if( ! -e $nfn ) {  # nothing in the way?
-         $rename_file->( $fn, $nfn );
-         $fnm = $nfn;
-         }
-      else {           # something in the way?
-         if( lc($fn) eq lc($nfn) ) {
-            print( "recase ",ms_esc($fn)," ",ms_esc($nfn),"\n" );
-            $rename_file->( $fn, $nfn );
-            }
-         else {
-            printf( "%8d %s\n",$nfs, ms_esc($nfn) );
-            printf( "%8d %s\n", $fs, ms_esc( $fn) );
-            if( $fs == $nfs ) {
-               $remove_file->($fn);
-               }
-            else {
-               $xt = humanExtOf( $nfn );
-               if( $xt eq $mtpdf ) {
-                  if( $fs > $nfs ) {
-                     $remove_file->($fn);
-                     }
-                  else {
-                     $remove_file->( $nfn );
-                     $rename_file->( $fn, $nfn );
-                     }
-                  }
-               else {
-                  print( "move blocked" );
-                  if( $xt eq 'epub' ) {
-                     print( "\n" , 'diff_epub ', ms_esc($nfn), ' ', ms_esc($fn) );
-                     }
-                  $mb = 1;
-                  }
-               }
-            }
-         printf( "\n" );
+   my $stem = normalized_stem($fn, $dir, \@log);
+   my $suffix = join('', reverse @fn_suffix);
+   my ($title, $year) = $stem =~ /^(.+)\.(\d{4})$/;
+   if( defined $year ) {
+      my $years = $years{$directory} //= {};
+      my $key = stem_key($title);
+      if( lc($suffix) eq ".$mtpdf" || !exists $years->{$key} ) {
+         $years->{$key} = $year;
          }
       }
-   return ($mb, $xt);
+   my $raw_stem = substr($fn, 0, length($fn) - length($suffix));
+   my $kind = ebook_suffix($suffix) ? 'ebook' : lc($suffix) eq ".$mtpdf" ? 'pdf' : undef;
+   my $file = {
+      path => $path, dir => $dir, directory => $directory, name => $fn,
+      stem => $stem, raw_stem => $raw_stem, suffix => $suffix, log => \@log,
+      dated => defined $year, kind => $kind,
+      };
+   push @candidates, $file;
+   if( defined $kind ) {
+      push @{$groups{$directory}{stem_key($raw_stem)}}, $file;
+      $stem_owners{$directory}{stem_key($raw_stem)}{$kind} = 1;
+      }
+   }
+
+my ($mvUndoLog_fnm, $mvUndoLog, $mvCount);
+if( !$opt_n ) {
+   my $log_dir = $ENV{"HOME"} or die "HOME not defined?\n";
+   $mvUndoLog_fnm = File::Spec->catfile($log_dir, 'qf_mv.log');
+   open( $mvUndoLog, '>>', $mvUndoLog_fnm ) or die "$mvUndoLog_fnm: $!\n";
+   print {$mvUndoLog} "\n";
+   $mvCount = 0;
+   }
+
+# Map preview paths to the original files for later collision checks.
+my %preview;
+sub disk_path($path) {
+   return $preview{$path} if $opt_n && exists $preview{$path};
+   return (-e $path || -l $path) ? $path : undef;
+   }
+
+sub move_without_clobber($path, $target) {
+   my @before = lstat($path);
+   return (0, 0) unless @before;
+   my $status = system('mv', '-nT', '--', $path, $target);
+   my @after = lstat($target);
+   my $moved = @after && !defined disk_path($path) &&
+      $before[0] == $after[0] && $before[1] == $after[1];
+   my $cancelled = $status != -1 && (($status & 127) == 2 || ($status >> 8) == 130);
+   return ($moved, $cancelled);
+   }
+
+sub apply_moves(@moves) {
+   if( !$opt_n ) {
+      my @completed;
+      my $interrupted;
+      local $SIG{INT} = sub { $interrupted = 1; };
+      for my $move ( @moves ) {
+         my ($path, $target) = @$move;
+         my ($moved, $cancelled) = move_without_clobber($path, $target);
+         push @completed, $move if $moved;
+         next if $moved && !$interrupted && !$cancelled;
+
+         warn "Rename failed, interrupted or blocked: $path -> $target\n";
+         for my $previous ( reverse @completed ) {
+            my ($old, $new) = @$previous;
+            my ($restored) = move_without_clobber($new, $old);
+            warn "Could not undo rename: $new -> $old\n" unless $restored;
+            }
+         exit 130 if $interrupted || $cancelled;
+         return 0;
+         }
+      }
+   for my $move ( @moves ) {
+      my ($path, $target) = @$move;
+      print "move.now ", ms_esc($path), "\nmove.new ", ms_esc($target), "\n";
+      if( $opt_n ) {
+         $preview{$target} = disk_path($path);
+         $preview{$path} = undef;
+         }
+      else {
+         print {$mvUndoLog} 'mv -nT -- ', ms_esc($target), ' ', ms_esc($path), "\n";
+         ++$mvCount;
+         }
+      }
+   return 1;
+   }
+
+sub plan_stem($file) {
+   my ($dir, $directory, $stem, $dated) = @{$file}{qw(dir directory stem dated)};
+   my $year = $dated ? undef : $years{$directory}{stem_key($stem)};
+   return (publication_month(defined $year ? "$stem.$year" : $stem, $dir), defined $year);
    }
 
 my $mvBlocked = 0;
 my %countByExt;
-sub processFiles() {
-   for my $nm ( @files ) {
-      my ($mb,$xt) = processFilenames( $nm );
-      $mvBlocked = $mvBlocked + $mb;
-      if( $xt ) {
-         ++$countByExt{$xt};
+sub blocked_move($path, $target, $suffix) {
+   print "move blocked ", ms_esc($path), " -> ", ms_esc($target), "\n";
+   print "diff_epub ", ms_esc($target), " ", ms_esc($path), "\n"
+      if lc($suffix) eq '.epub' && defined disk_path($target);
+   ++$mvBlocked;
+   ++$countByExt{$suffix || '???'};
+   }
+
+sub remove_identical($path, $target) {
+   my $source = disk_path($path);
+   my $destination = disk_path($target);
+   return 0 unless defined $source && defined $destination && lc($path) ne lc($target);
+   return 0 if -l $source || -l $destination || !-f $source || !-f $destination;
+   return 0 unless compare($source, $destination) == 0;
+   print "removing identical copy ", ms_esc($path), "\n";
+   if( $opt_n ) {
+      $preview{$path} = undef;
+      return 1;
+      }
+   return 1 if unlink($path);
+   warn "Unlink failed: $path: $!\n";
+   return 0;
+   }
+
+sub process_group(@files) {
+   my ($directory, $raw_stem, $kind) = @{$files[0]}{qw(directory raw_stem kind)};
+   my ($ebook) = grep { ($_->{kind} // '') eq 'ebook' } @files;
+   my ($target_stem, $inferred) = plan_stem($ebook // $files[0]);
+   my @moves;
+   for my $file ( @files ) {
+      my ($dir, $name, $path, $suffix, $log) = @{$file}{qw(dir name path suffix log)};
+      my $new_name = stem_key($target_stem) eq stem_key($raw_stem) ? $name : $target_stem . $suffix;
+      if( $name ne $new_name ) {
+         push @$log, "new name=$new_name";
+         push @moves, [$path, $dir . $new_name, $suffix];
          }
+      print join("\n", @$log), "\n" if @$log && ($opt_v || $name ne $new_name);
+      }
+   return unless @moves;
+
+   my $occupied_stem = 0;
+   if( defined $kind ) {
+      my $incoming = $stem_owners{$directory}{stem_key($raw_stem)};
+      my $existing = $stem_owners{$directory}{stem_key($target_stem)} // {};
+      # An undated ebook can join an orphan dated PDF, as long as it has no PDF of its own.
+      $occupied_stem = $existing->{ebook} || ($existing->{pdf} && (!$inferred || $incoming->{pdf}));
+      }
+   if( !$occupied_stem && !grep { defined disk_path($_->[1]) } @moves ) {
+      if( apply_moves(@moves) ) {
+         if( defined $kind ) {
+            for my $file ( @files ) {
+               $stem_owners{$directory}{stem_key($target_stem)}{$file->{kind}} = 1;
+               }
+            }
+         return;
+         }
+      }
+   elsif( @files == 1 && remove_identical(@{$moves[0]}[0, 1]) ) {
+      return;
+      }
+   blocked_move(@$_) for @moves;
+   }
+
+# Let the canonical spelling claim the dated name before other spellings.
+my @ordered = sort {
+   ($b->{name} eq $b->{stem} . $b->{suffix}) <=> ($a->{name} eq $a->{stem} . $a->{suffix})
+   } @candidates;
+for my $file ( @ordered ) {
+   if( defined $file->{kind} ) {
+      my $group = delete $groups{$file->{directory}}{stem_key($file->{raw_stem})};
+      process_group(@$group) if $group;
+      }
+   else {
+      process_group($file);
       }
    }
 
-processFiles();
-
-for my $fn ( keys %missingTrailYr ) {
-   if( exists $nm2trailYr{$fn} ) {
-      my $yr4 = $nm2trailYr{$fn};
-      for my $aref1 ( @{$missingTrailYr{$fn}} ) {
-         my ($dn, $suffix) = @{$aref1}[0..1];
-         my $old = $dn . $fn . $suffix;
-         my $new_stem = $monconv_short->($monconv_long->($fn . '.' . $yr4, $dn), $dn);
-         my $new = $dn . $new_stem . $suffix;
-         if( -e $old && !-e $new ) {
-            $rename_file->( $old, $new );
-            }
-         else {
-            print( "FixMiss.blocked ", ms_esc($old), " -> ", ms_esc($new), "\n" );
-            }
-         }
-      }
-   }
-
-print("examined ", scalar @files, " filenames, ", $mvBlocked, " moves blocked\n" );
+print("examined ", scalar @candidates, " filenames, ", $mvBlocked, " moves blocked\n");
 if( $mvUndoLog_fnm && $mvUndoLog ) {
    close( $mvUndoLog );
    if( $mvCount && $mvCount > 0 ) {

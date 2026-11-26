@@ -50,36 +50,83 @@ def determine_largest_valid_year(years):
 EBOOK_SOURCE_EXTS = (".epub", ".azw3", ".azw4", ".mobi", ".chm", ".fb2")
 
 
-def sync_medtype_sibling_sources(directory, old_filename, new_filename):
-    """
-    When a .medtype.pdf is renamed, rename matching source ebook siblings so
-    subsequent `ep` runs do not treat the .medtype.pdf as missing.
-    """
+def medtype_sibling_moves(directory, old_filename, new_filename):
     old_stem = re.sub(r"\.medtype\.pdf$", "", old_filename, flags=re.IGNORECASE)
     new_stem = re.sub(r"\.medtype\.pdf$", "", new_filename, flags=re.IGNORECASE)
     if old_stem == new_stem:
-        return
+        return []
 
-    search_dir = directory or "."
-    try:
-        entries = os.listdir(search_dir)
-    except OSError:
-        return
-
-    ext_set = set(EBOOK_SOURCE_EXTS)
-    for entry in entries:
+    moves = []
+    for entry in sorted(os.listdir(directory or ".")):
         entry_base, entry_ext = os.path.splitext(entry)
-        if entry_ext.lower() not in ext_set or entry_base != old_stem:
+        if entry_ext.lower() not in EBOOK_SOURCE_EXTS:
             continue
-        old_src = os.path.join(directory, entry)
-        new_src = os.path.join(directory, f"{new_stem}{entry_ext}")
-        if not os.path.isfile(old_src) or old_src == new_src:
-            continue
-        if os.path.exists(new_src) and old_src.lower() != new_src.lower():
-            print(f"Skipping sibling rename (target exists): {entry} -> {new_stem}{entry_ext}")
-            continue
-        os.rename(old_src, new_src)
-        print(f"Renamed sibling: {entry} -> {new_stem}{entry_ext}")
+        path = os.path.join(directory, entry)
+        if os.path.normcase(entry_base) == os.path.normcase(new_stem):
+            # Every supported ebook extension at this stem shares the same PDF.
+            raise FileExistsError(f"ebook already uses the destination stem: {path}")
+        if os.path.normcase(entry_base) == os.path.normcase(old_stem) and os.path.isfile(path):
+            moves.append((path, os.path.join(directory, new_stem + entry_ext)))
+    return moves
+
+
+def is_case_only_rename(source, target):
+    if source.lower() != target.lower() or not os.path.lexists(target):
+        return False
+    # A case-insensitive lookup may find the source under the target spelling.
+    # A separately listed entry is a collision even if it is a hard link.
+    directory, basename = os.path.split(target)
+    return basename not in os.listdir(directory or ".") and os.path.samestat(
+        os.lstat(source), os.lstat(target)
+    )
+
+
+def check_rename_target(source, target):
+    if os.path.lexists(target) and not is_case_only_rename(source, target):
+        raise FileExistsError(f"target exists: {target}")
+
+
+def move_file(source, target):
+    if is_case_only_rename(source, target):
+        os.rename(source, target)
+        return
+    result = subprocess.run(["mv", "-nT", "--", source, target])
+    if result.returncode:
+        raise OSError(f"rename failed: {source} -> {target}")
+    if os.path.lexists(source):
+        raise FileExistsError(f"target exists: {target}")
+
+
+def apply_renames(moves):
+    for source, target in moves:
+        check_rename_target(source, target)
+
+    completed = []
+    try:
+        for source, target in moves:
+            before = os.lstat(source)
+            recasing = is_case_only_rename(source, target)
+            try:
+                move_file(source, target)
+            except (OSError, KeyboardInterrupt):
+                if (
+                    os.path.lexists(target)
+                    and (not os.path.lexists(source) or (recasing and not is_case_only_rename(source, target)))
+                    and os.path.samestat(before, os.lstat(target))
+                ):
+                    completed.append((source, target))
+                raise
+            completed.append((source, target))
+    except (OSError, KeyboardInterrupt):
+        for source, target in reversed(completed):
+            try:
+                move_file(target, source)
+            except OSError as error:
+                print(f"Could not undo rename: {error}", file=sys.stderr)
+        raise
+
+    for source, target in completed:
+        print(f"Renamed: {source} -> {target}")
 
 
 def rename_file(file_path, largest_year):
@@ -90,54 +137,37 @@ def rename_file(file_path, largest_year):
     directory, filename = os.path.split(file_path)
     base, ext = os.path.splitext(filename)
 
-    # Normalize the extension to lowercase
-    ext = ext.lower()
-
-    # Ensure we are dealing with a .pdf file
-    if ext != ".pdf":
+    if ext.lower() != ".pdf":
         print(f"Skipping non-PDF file: {filename}")
         return
 
-    # Normalize file extension if not already lowercase
     normalized_filename = f"{base}.pdf"
-    normalized_file_path = os.path.join(directory, normalized_filename)
-    if file_path != normalized_file_path:
-        if os.path.exists(normalized_file_path) and file_path.lower() != normalized_file_path.lower():
-            print(f"Skipping extension normalization (target exists): {normalized_filename}")
-            return
-        os.rename(file_path, normalized_file_path)
-        file_path = normalized_file_path
-        filename = normalized_filename
-        print(f"Renamed for extension normalization: {filename}")
+    match = re.search(
+        r"(?<!\d)([0-9]{4})((?:\.[0-9]{2}){0,2}\.(?:medtype\.)?pdf)$",
+        normalized_filename,
+        re.IGNORECASE,
+    )
+    is_medtype = normalized_filename.lower().endswith(".medtype.pdf")
+    if match:
+        new_filename = f"{normalized_filename[:match.start(1)]}{largest_year}{match.group(2).lower()}"
+    elif is_medtype:
+        new_filename = re.sub(
+            r"medtype\.pdf$", f"{largest_year}.medtype.pdf", normalized_filename, flags=re.IGNORECASE
+        )
+    else:
+        new_filename = f"{base}.{largest_year}.pdf"
 
-    # Check if a valid year (optionally followed by .MM or .MM.DD) already exists at the end of the filename
-    match = re.search(r"(\d{4})((?:\.\d{2}){0,2}\.(?:medtype\.)?pdf)$", filename, re.IGNORECASE)
-    existing_year = int(match.group(1)) if match else None
-
-    # Skip renaming if the existing year matches the largest valid year
-    if existing_year == largest_year:
+    if filename == new_filename:
         print(f"Correct year already in file name: {filename}")
         return
 
-    # Construct the new filename
-    is_medtype = bool(re.search(r"\.medtype\.pdf$", filename, re.IGNORECASE))
-    if match:
-        new_filename = f"{filename[:match.start(1)]}{largest_year}{match.group(2)}"
-    elif is_medtype:
-        new_filename = re.sub(r"medtype\.pdf$", f"{largest_year}.medtype.pdf", filename, flags=re.IGNORECASE)
-    else:
-        new_filename = re.sub(r"pdf$", f"{largest_year}.pdf", filename, flags=re.IGNORECASE)
+    try:
+        moves = medtype_sibling_moves(directory, filename, new_filename) if is_medtype else []
+        moves.append((file_path, os.path.join(directory, new_filename)))
+        apply_renames(moves)
+    except FileExistsError as error:
+        print(f"Could not rename {filename}: {error}", file=sys.stderr)
 
-    # Perform the renaming
-    new_file_path = os.path.join(directory, new_filename)
-    if file_path != new_file_path:
-        if os.path.exists(new_file_path) and file_path.lower() != new_file_path.lower():
-            print(f"Skipping rename (target exists): {filename} -> {new_filename}")
-            return
-        os.rename(file_path, new_file_path)
-        print(f"Renamed: {filename} -> {new_filename}")
-        if is_medtype:
-            sync_medtype_sibling_sources(directory, filename, new_filename)
 
 def main(file_paths):
     # Get the current year and calculate the max valid year
