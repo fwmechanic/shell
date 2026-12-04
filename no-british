@@ -1,0 +1,121 @@
+#!/usr/bin/env perl
+# no-british: find British spellings, so that what is written for me stays American.
+#
+#   no-british FILE...        check the files ("-" or no FILE: standard input)
+#   no-british --staged       in a git repo: check the lines the next commit adds
+#   no-british --install-hook in a git repo: make its pre-commit hook run --staged
+#
+# Prints each hit as FILE:LINE: word, and exits 1 if there was one.
+# A line that says spelling-ok is skipped; use that where a British word is meant
+# (a quotation, a name such as Earl Grey).  spelling-ok
+#
+# The word list is the RULES below.  The "ou" words are matched anywhere in a word,
+# so every form is caught and no word that keeps its "ou" is: four, hour, contour.
+use strict;
+use warnings;
+
+my $OU = join '|', qw(arb arm behavi cand clam col demean endeav fav ferv flav harb hon
+                      hum lab neighb od parl ranc rig rum sav savi splend succ tum val vap vig);
+
+my $ISE = join '|', qw(anonym apolog author capital categor central character critic custom
+                       digit emphas final formal general harmon initial italic local maxim memor
+                       minim modern neutral normal optim organ parallel penal popular priorit
+                       random rational real recogn sanit serial special stabil standard summar
+                       symbol sympath synchron token util vector visual);
+
+my $LL = join '|', qw(cancel channel counsel dial equal fuel initial label level marvel model
+                      quarrel signal total travel tunnel);
+
+my @RULES = (
+   qr/\w*(?:$OU)our\w*/i,                               # the -our words
+   qr/\w*mou(?:ld|lt)\w*/i,                             # and their kin  spelling-ok
+   qr/\b\w+isations?\b/i,                               # every -isation is British
+   qr/\b(?:$ISE)is(?:e|ed|es|ing|er|ers|able)\b/i,      # the -ise verbs
+   qr/\b(?:analy|cataly|paraly)s(?:e|ed|ing|er|ers)\b/i,
+   qr/\b(?:$LL)l(?:ed|ing|er|ers|or|ors|ous)\b/i,       # the doubled l
+   qr/\b\w*(?:centre|metre|fibre|litre|calibre)\w*/i,   # spelling-ok
+   qr/\b(?:theatre|sombre|spectre|meagre)s?\b/i,        # spelling-ok
+   qr/\b(?:defence|offence|licence|pretence)\w*/i,      # spelling-ok
+   qr/\bgrey(?!hound)\w*/i,                             # spelling-ok
+   qr/\b(?:whilst|amongst|learnt)\b/i,                  # spelling-ok
+   qr/\bprogrammes?\b/i,                                # spelling-ok
+   qr/\bpractis(?:e|ed|es|ing)\b/i,                     # spelling-ok
+   qr/\b(?:artefact|catalogue|judgement|cheque|kerb|plough|tyre|storey)s?\b/i,  # spelling-ok
+   qr/\b(?:ageing|aluminium|jewellery|skilful|wilful|instalments?|fulfil|enrol)\b/i,  # spelling-ok
+   qr/\b(?:manoeuvr|sceptic|pyjama|enquir)\w*/i,        # spelling-ok
+);
+
+my $hits = 0;
+
+sub check_line {  # report the British words of one line
+   my ($where, $line) = @_;
+   return if $line =~ /spelling-ok/;
+   my %seen;
+   for my $rule (@RULES) {
+      while ($line =~ /($rule)/g) {
+         next if $seen{lc $1}++;
+         print "$where: $1\n";
+         $hits++;
+      }
+   }
+}
+
+sub check_handle {
+   my ($name, $fh) = @_;
+   while (my $line = <$fh>) {
+      check_line("$name:$.", $line);
+   }
+}
+
+sub check_staged {  # the added lines of the staged change, with their line numbers
+   open my $diff, '-|', qw(git diff --cached -U0 --no-color --diff-filter=AM)
+      or die "no-british: cannot run git: $!\n";
+   my ($file, $n);
+   while (my $line = <$diff>) {
+      if    ($line =~ m{^\+\+\+ (?:b/)?(.*)})          { $file = $1; }
+      elsif ($line =~ /^@@ -\S+ \+(\d+)/)              { $n = $1; }
+      elsif (defined $file && $line =~ /^\+(.*)/s)     { check_line("$file:$n", $1); $n++; }
+   }
+   close $diff or die "no-british: git diff failed\n";
+}
+
+sub install_hook {
+   chomp(my $hook = `git rev-parse --git-path hooks/pre-commit`);
+   die "no-british: not in a git repo\n" if $? || $hook eq '';
+   if (-e $hook) {
+      open my $in, '<', $hook or die "no-british: $hook: $!\n";
+      my $has = grep { /no-british/ } <$in>;
+      print $has ? "already there: $hook\n"
+                 : "no-british: $hook exists; add this line to it yourself:\n   no-british --staged || exit 1\n";
+      exit($has ? 0 : 1);
+   }
+   open my $out, '>', $hook or die "no-british: $hook: $!\n";
+   print $out <<'HOOK';
+#!/bin/sh
+# Refuse a commit that adds British spellings. no-british is in the "shell" repo,
+# which is on PATH; without it the commit goes through with a warning.
+if command -v no-british >/dev/null; then
+   no-british --staged || { echo "pre-commit: British spellings above; fix them, or mark the line spelling-ok" >&2; exit 1; }
+else
+   echo "pre-commit: no-british is not on PATH, spellings not checked" >&2
+fi
+HOOK
+   close $out;
+   chmod 0755, $hook;
+   print "installed: $hook\n";
+}
+
+my $arg = $ARGV[0] // '-';
+if    ($arg eq '--staged')       { check_staged(); }
+elsif ($arg eq '--install-hook') { install_hook(); exit 0; }
+elsif ($arg =~ /^--/)            { die "usage: no-british [FILE...] | --staged | --install-hook\n"; }
+else {
+   for my $name (@ARGV ? @ARGV : ('-')) {
+      if ($name eq '-') { check_handle('stdin', \*STDIN); next; }
+      next if -d $name || -B $name;   # folders and binary files hold no prose
+      open my $fh, '<', $name or die "no-british: $name: $!\n";
+      check_handle($name, $fh);
+      close $fh;
+   }
+}
+exit($hits ? 1 : 0);
