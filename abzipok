@@ -12,32 +12,31 @@
 #
 
 die() { printf %s "${@+$@$'\n'}" 1>&2 ; exit 1 ; }
-see() ( { set -x; } 2>/dev/null ; "$@" )
+set -o pipefail
 dieifnotinpath() { command -v "$1" >/dev/null || die "$1 not in PATH"; }
 
 dieifnotinpath 7z
 dieifnotinpath zf
 
 dirs_in_archive() {
-   7z l "$1" | perl -lne '/^\d{4}\-\d{2}\-\d{2} \d{2}:\d{2}:\d{2}\Q D....\E\s+0\s+0\s+(\S.*)$/ && print "$1"'
+   # Technical output preserves leading spaces that the tabular listing loses.
+   7z l -slt -ba -spd -- "$1" | perl -lne '
+      if (/^Path = (.*)$/) { $path = $1; ++$entries }
+      if (defined $path && /^(?:Folder = \+|Attributes = D)/) {
+         print $path;
+         undef $path;
+      }
+      END { exit 1 unless $entries }
+   '
    }
 
 do1file() (
    fnm="$1"  # ; echo "fnm=$1'"
    [[ -f "$fnm" ]] || die "$fnm is not a file"
 
-   # break down $fnm:
-   fpath=""
-   if [[ $fnm == */* ]]; then
-      fpath="${fnm%/*}/"
-      cd "$fpath" || die "cd to $fpath failed"
-   fi                                   # ; echo "fpath=$fpath'"
-
-   sanspath="${1##*/}"       #  ; echo "sanspath=$sanspath'"    # https://stackoverflow.com/a/965069
-   ext="${sanspath##*.}"     #  ; echo "ext=$ext'"
-   sansext="${sanspath%.*}"  #  ; echo "sansext=$sansext'"
-
-   dirs_in="$(dirs_in_archive "$fnm")"
+   sanspath="${fnm##*/}"
+   sansext="${sanspath%.*}"
+   dirs_in="$(dirs_in_archive "$fnm")" || die "Cannot inspect $fnm"
    if [ "$dirs_in" != "$sansext" ]; then
       printf "%s needs repack: dirs_in: %s\n" "$fnm" "$dirs_in"
       zf "$fnm"
@@ -46,6 +45,8 @@ do1file() (
    fi
    )
 
+status=0
 for fnm in "$@"; do
-   do1file "$fnm"
+   do1file "$fnm" || status=1
 done
+exit "$status"

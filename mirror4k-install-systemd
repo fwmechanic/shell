@@ -8,7 +8,7 @@ Installs/updates mirror4k as a single systemd oneshot service (no .path unit).
 Examples:
   sudo ./mirror4k-install-systemd ./mirror4k
 Usage:
-  sudo $0 [SOURCE_SCRIPT]
+  sudo $0 [--] [SOURCE_SCRIPT]
   sudo $0 --remove
 
 Env overrides:
@@ -33,12 +33,13 @@ init_logging() {
     INSTALLER_LOG_FILE="$state_dir/mirror4k-setup.log"
   fi
 
-  mkdir -p "$(dirname "$INSTALLER_LOG_FILE")" 2>/dev/null || true
+  [[ $INSTALLER_LOG_FILE == -* ]] && INSTALLER_LOG_FILE="./$INSTALLER_LOG_FILE"
+  mkdir -p -- "$(dirname -- "$INSTALLER_LOG_FILE")" 2>/dev/null || true
 }
 
 log() {
   local level="$1"; shift
-  printf '%s [%s] %s\n' "$(ts)" "$level" "$*" | tee -a "$INSTALLER_LOG_FILE" >&2
+  printf '%s [%s] %s\n' "$(ts)" "$level" "$*" | tee -a -- "$INSTALLER_LOG_FILE" >&2
 }
 info()  { log INFO  "$*"; }
 warn()  { log WARN  "$*"; }
@@ -53,7 +54,6 @@ inpath_or_die() { command -v "$1" >/dev/null 2>&1 || die "$1 not in PATH"; }
 
 SERVICE_NAME="${SERVICE_NAME:-mirror4k}"
 
-SRC_SCRIPT="${1:-./mirror4k}"
 INSTALL_PATH="/usr/local/bin/$SERVICE_NAME"
 
 # -------------------------- helpers --------------------------
@@ -108,17 +108,17 @@ install_or_fixup_script() {
   ensure_parent_dir "$dst"
 
   # Idempotent: only install if content differs (or missing)
-  if [[ -f "$dst" ]] && cmp -s "$src" "$dst"; then
+  if [[ -f "$dst" ]] && cmp -s -- "$src" "$dst"; then
     info "Script unchanged: $dst"
     ensure_mode "$dst" 0755
     return 0
   fi
 
   if command -v install >/dev/null 2>&1; then
-    see install -o root -g root -m 0755 "$src" "$dst" || die "Failed to install $src to $dst"
+    see install -o root -g root -m 0755 -- "$src" "$dst" || die "Failed to install $src to $dst"
   else
     warn "install(1) not found; falling back to cp/chmod"
-    see cp -f "$src" "$dst" || die "Failed to copy $src to $dst"
+    see cp -f -- "$src" "$dst" || die "Failed to copy $src to $dst"
     ensure_mode "$dst" 0755
     see chown root:root "$dst" 2>/dev/null || warn "chown root:root failed (continuing)"
   fi
@@ -201,7 +201,7 @@ enable_and_maybe_test_run_service() {
 
 show_status() {
   info "Status: ${SERVICE_NAME}.service"
-  systemctl --no-pager status "${SERVICE_NAME}.service" 2>&1 | tee -a "$INSTALLER_LOG_FILE" >&2 || true
+  systemctl --no-pager status -- "${SERVICE_NAME}.service" 2>&1 | tee -a -- "$INSTALLER_LOG_FILE" >&2 || true
   info "Logs: sudo journalctl -o short-iso --no-hostname -u mirror4k.service -b --no-pager"
 }
 
@@ -246,11 +246,12 @@ if [[ "${1-}" == "--remove" ]]; then
   exit 0
 fi
 
-if [[ -n "${3-}" ]]; then
-  usage
-fi
-
+if [[ ${1-} == -- ]]; then shift; fi
+(( $# <= 1 )) || usage
+SRC_SCRIPT="${1-./mirror4k}"
 require_readable_file "$SRC_SCRIPT"
+IFS= read -r -d '' SRC_SCRIPT < <(realpath -ze -- "$SRC_SCRIPT") ||
+  die "Cannot resolve source script"
 
 UNIT_CHANGED=0
 SCRIPT_CHANGED=0

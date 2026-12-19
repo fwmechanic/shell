@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
 die()  { printf %s "${@+$@$'\n'}" 1>&2 ; exit 1 ; }
-see() ( { set -x; } 2>/dev/null ; "$@" ) ;
+set -o pipefail
 have() { command -v "$1" &>/dev/null; }
 
 # ISO=Fedora-Sway-Live-x86_64-42-1.1.iso
@@ -12,35 +12,39 @@ have umount || die "missing needed prog: umount"
 
 unmount_partitions() {
   # List all partitions under $DEV (skip the first line, which is the disk itself)
-  lsblk -lnpo NAME "$DEV" | tail -n +2 | while read -r part; do
-      mp=$(lsblk -no MOUNTPOINT "$part")
+  lsblk -lnpo NAME -- "$DEV" | tail -n +2 | while IFS= read -r part; do
+      mp=$(lsblk -no MOUNTPOINT -- "$part") || die "Cannot inspect $part"
       if [ -n "$mp" ]; then
           echo "Unmounting $part from $mp"
-          sudo umount "$part" || die "Failed to unmount $part"
+          sudo umount -- "$part" || die "Failed to unmount $part"
       fi
   done
   }
 
 
+IFS= read -r -d '' ISO < <(realpath -ze -- "$ISO") || die "Cannot resolve ISO"
+IFS= read -r -d '' DEV < <(realpath -ze -- "$DEV") || die "Cannot resolve device"
 test -f "$ISO" || die "ISO is not a file: $ISO"
 if ! test -b "$DEV"; then
    lsblk
    die "DEV is not a block device: $DEV"
    fi
 
+bytecount=$(stat -c%s -- "$ISO") || die "Cannot determine ISO size"
+[[ $bytecount =~ ^[1-9][0-9]*$ ]] || die "Invalid ISO size: $bytecount"
+
 echo "ISO $ISO"
 echo "DEV $DEV"
 
-unmount_partitions
+unmount_partitions || die "Cannot prepare $DEV"
 
 if test -z "$1"; then  # $1 is presumably "check" or similar
    echo "burning device..."
-   sudo dd if="$ISO" of="$DEV" bs=4M status=progress conv=fsync
+   sudo dd if="$ISO" of="$DEV" bs=4M status=progress conv=fsync || die "Write failed"
 fi
 
-bytecount=$(stat -c%s "$ISO")  # ISO size in bytes
 echo "comparing first $bytecount bytes of $DEV"
-sudo cmp -n "$bytecount" "$ISO" "$DEV" || die "comparison FAILED"
+sudo cmp -n "$bytecount" -- "$ISO" "$DEV" || die "comparison FAILED"
 echo "OK: USB $DEV matches ISO"
 
 if have udisksctl; then

@@ -15,12 +15,21 @@ TAGS_FIELDS=+K+z+S+l+n
 TAGS_EXTRAS=+f
 #            f           Include [a tag record] for the base file name of every input file
 
+set -o pipefail
 TAGS_FNM_BASE=.k_edit_tags
+# Keep Ctags output beside the final index for --tag-relative=yes.
+raw=$(mktemp "${TAGS_FNM_BASE}.XXXXXXXX") || die "Cannot stage tags"
+work=$(mktemp -d "${TAGS_FNM_BASE}.XXXXXXXX") || { unlink -- "$raw"; die "Cannot stage tags"; }
+cleanup() {
+   if [[ -f $raw ]]; then unlink -- "$raw"; fi
+   find "$work" -depth -delete
+}
+trap cleanup EXIT
 
 CTAGS_CLI=(
     ctags
     --options="$HOME/.ctags"  # this file is NOT automatically read by ctags!!! (and you can't use ~/.ctags here!)
-    -o "$TAGS_FNM_BASE"       # specify output file
+    -o "$raw"       # specify output file
   # --totals=yes              # print statistics about input and output
     --tag-relative=yes        # use paths relative to the tag file
     --excmd=number            # use line numbers instead of search patterns
@@ -30,19 +39,30 @@ CTAGS_CLI=(
   # --verbose                 # print debug messages
 )
 
-#                          | tee /dev/stderr
-#
-rg()  { command rg --files | "${CTAGS_CLI[@]}"             "$@" -L -      ; }
-all() { see                  "${CTAGS_CLI[@]}" --quiet=yes "$@" --recurse ; }
+# Ctags parses options even in -L lists. Never split a filename across lines.
+file_list() {
+   command rg --files -0 | perl -0ne '
+      chomp;
+      die "Cannot represent filename in a Ctags list: $_\n" if /[\r\n]/;
+      print "./$_\n";
+   '
+}
 
-"${1:-rg}" 2>&1 > /dev/null | grep -vF "ctags: Notice: ignoring null tag in"
+rg()  { file_list | "${CTAGS_CLI[@]}" -L -; }
+all() { see "${CTAGS_CLI[@]}" --quiet=yes --recurse; }
 
-before="$(< "$TAGS_FNM_BASE" wc -l)"
-grep -vF 'anonymousObject' "$TAGS_FNM_BASE" > "$TAGS_FNM_BASE".tmp ; mv "$TAGS_FNM_BASE".tmp "$TAGS_FNM_BASE"
-after="$(< "$TAGS_FNM_BASE" wc -l)"
+mode=${1:-rg}
+case "$mode" in
+   rg|all) "$mode" 2>&1 >/dev/null | sed '/ctags: Notice: ignoring null tag in/d' || die "Tag generation failed" ;;
+   *) die "Usage: tagr [rg|all]" ;;
+esac
 
-if (( before > after )) ; then
+before=$(wc -l < "$raw") || die "Cannot count tags"
+sed '/anonymousObject/d' "$raw" > "$work/index" || die "Cannot filter tags"
+after=$(wc -l < "$work/index") || die "Cannot count tags"
+mv -fT -- "$work/index" "$TAGS_FNM_BASE" || die "Cannot publish tags"
+if (( before > after )); then
    echo "$after tags (after removing $((before - after)) anonymousObject tags)"
 else
    echo "$after tags"
-   fi
+fi

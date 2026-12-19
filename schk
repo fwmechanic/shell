@@ -1,18 +1,27 @@
 #!/usr/bin/env bash
 
-die() { printf %s "${@+$@$'\n'}" 1>&2 ; exit 1 ; }
+die() { printf '%s\n' "$*" >&2; exit 1; }
 
-command -v shellcheck > /dev/null || die "shellcheck not available"
-
+command -v shellcheck >/dev/null || die "shellcheck not available"
 [[ -n "$1" ]] || die "missing shell-script-filename"
 
-out=".schk"
-# set -x
-# SC1017 file contains DOS newlines  KG: on Git for Windows bash this is not a problem, so ignore
-shellcheck -f gcc -e SC1017 "$@" > "$out"
-if [[ "$(wc -l "$out" | cut -d ' ' -f 1)" -gt 0 ]]; then
-   edittempsync "$out"
-else
+# Keep ShellCheck options available. Protect existing files passed by a glob.
+args=()
+for arg in "$@"; do
+   if [[ $arg == -* && $arg != -- && -f $arg ]]; then
+      arg="./$arg"
+   fi
+   args+=("$arg")
+done
+
+out=$(mktemp ./.schk.XXXXXXXX) || die "Cannot create diagnostics file"
+trap 'unlink -- "$out"' EXIT
+# Git Bash accepts DOS newlines, so ignore SC1017.
+status=0
+shellcheck -f gcc -e SC1017 "${args[@]}" > "$out" || status=$?
+if [[ -s $out ]]; then
+   edittempsync "$out" || die "Cannot open ShellCheck diagnostics"
+elif (( status == 0 )); then
    echo "clean: $*"
 fi
-rm -f "$out"
+exit "$status"

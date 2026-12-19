@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import wave
 from zipfile import ZipFile
 
 
@@ -202,3 +203,227 @@ esac''')
         self.command("git-restore-lfs", success=False)
         self.assertEqual((self.cwd / "attempts").read_text().splitlines(),
                          ["--literal-pathspecs restore --staged -- file"])
+
+    def test_archive_check_does_not_repack_a_failed_listing(self):
+        self.stub("zf", 'echo "$1" >> repacked')
+        (self.cwd / "sub").mkdir()
+        for name in ["-Book", "sub/-Book", "sub/Other"]:
+            with ZipFile(self.cwd / (name + ".zip"), "w") as z:
+                z.writestr("-Book/", b"")
+                z.writestr("-Book/song.mp3", b"song")
+        (self.cwd / "broken.zip").write_text("broken")
+        with ZipFile(self.cwd / " Space.zip", "w") as z:
+            z.writestr(" Space/", b"")
+        self.command("abzipok", "broken.zip", "-Book.zip", "sub/-Book.zip", " Space.zip",
+                     "sub/Other.zip", success=False)
+        self.assertEqual((self.cwd / "repacked").read_text(), "sub/Other.zip\n")
+
+    def test_7zwrap_keeps_switches_and_extracts_only_literal_names(self):
+        for name, member in [("-Book.zip", "first"), ("*.zip", "second"), ("other.zip", "third")]:
+            with ZipFile(self.cwd / name, "w") as z:
+                z.writestr(member, b"payload")
+        self.command("7zwrap", "x", "-y", "-Book.zip")
+        self.command("7zwrap", "-y", "x", "-spd", "--", "*.zip")
+        for name in ["first", "second"]:
+            self.assertEqual((self.cwd / name).read_bytes(), b"payload")
+        self.assertFalse((self.cwd / "third").exists())
+        self.assertEqual({p.name for p in (self.cwd / "_consumed").iterdir()},
+                         {"*.zip", "-Book.zip"})
+        self.assertEqual(list(self.cwd.glob("*.err")), [])
+
+    def test_7zwrap_and_mp3_propagate_batch_failures(self):
+        self.stub("m3u", "touch playlist")
+        (self.cwd / "-bad.rar").write_text("broken")
+        with ZipFile(self.cwd / "ok.rar", "w") as z:
+            z.writestr("song.mp3", b"song")
+        self.command("mp3", success=False)
+        self.assertFalse((self.cwd / "playlist").exists())
+        self.assertTrue((self.cwd / "-bad.rar.err").is_file())
+        self.assertTrue((self.cwd / "-bad.rar").is_file())
+        self.assertTrue((self.cwd / "_consumed/ok.rar").is_file())
+
+    def test_7zwrap_does_not_replace_a_consumed_file(self):
+        self.archive("Book.zip")
+        (self.cwd / "_consumed").mkdir()
+        saved = self.cwd / "_consumed/Book.zip"
+        saved.write_text("original")
+        self.command("7zwrap", "x", "Book.zip", success=False)
+        self.assertEqual(saved.read_text(), "original")
+        self.assertTrue((self.cwd / "Book.zip").is_file())
+
+    def test_archive_logs_do_not_overwrite_neighbors_or_extracted_files(self):
+        with ZipFile(self.cwd / "-Book.zip", "w") as z:
+            z.writestr("-Book.zip.out", b"member")
+        (self.cwd / "-Book.zip.err").write_text("unrelated")
+        self.command("7zwrap", "x", "-Book.zip")
+        self.assertEqual((self.cwd / "-Book.zip.out").read_bytes(), b"member")
+        self.assertEqual((self.cwd / "-Book.zip.err").read_text(), "unrelated")
+
+    def test_7zx_processes_each_literal_rar_once(self):
+        self.stub("7z", 'printf "%s\\n" "$*" >> calls')
+        self.command("7zx")
+        self.assertFalse((self.cwd / "calls").exists())
+        (self.cwd / "*.rar").touch()
+        (self.cwd / "-Book name.rar").touch()
+        self.command("7zx")
+        self.assertCountEqual((self.cwd / "calls").read_text().splitlines(),
+                              ["x -spd -- ./*.rar", "x -spd -- ./-Book name.rar"])
+
+    def test_tags_use_literal_names_in_lists_and_single_file_mode(self):
+        (self.home / ".ctags").touch()
+        (self.cwd / "-Zed.ts").write_text("export function testFn() {}\n")
+        for tool in ["tagr", "tagts"]:
+            self.command(tool)
+            tags = (self.cwd / ".k_edit_tags").read_text()
+            self.assertEqual(tags.count("testFn\t-Zed.ts\t"), 1)
+        self.command("tagts", "one", "-Zed.ts")
+        self.assertIn("testFn\t-Zed.ts\t", (self.cwd / ".k_edit_tags.original").read_text())
+
+    def test_tags_preserve_the_index_on_ctags_or_background_failure(self):
+        index = self.cwd / ".k_edit_tags"
+        index.write_text("old index")
+        (self.cwd / "source.ts").touch()
+        self.stub("ctags", "exit 2")
+        for tool in ["tagr", "tagts"]:
+            self.command(tool, "true", success=False)
+            self.assertEqual(index.read_text(), "old index")
+            self.command(tool, success=False)
+            self.assertEqual(index.read_text(), "old index")
+        self.stub("ctags", "exit 0")
+        self.stub("ts_tagger", "exit 3")
+        self.command("tagts", success=False)
+        self.assertEqual(index.read_text(), "old index")
+        self.assertEqual(list(self.cwd.glob(".k_edit_tags.*")), [])
+
+    def test_tagts_follows_linked_sdk_roots(self):
+        (self.cwd / "app.ts").touch()
+        (self.cwd / "node_modules").mkdir()
+        sdk = self.root / "sdk"
+        sdk.mkdir()
+        (sdk / "library.ts").write_text("export function fromSdk() {}\n")
+        (self.cwd / "node_modules/openai").symlink_to(sdk, target_is_directory=True)
+        self.command("tagts")
+        self.assertIn("fromSdk\tnode_modules/openai/library.ts", (self.cwd / ".k_edit_tags").read_text())
+
+    def test_tags_reject_line_breaks_without_truncating_index(self):
+        (self.home / ".ctags").touch()
+        (self.cwd / "x\n-Zed.ts").touch()
+        index = self.cwd / ".k_edit_tags"
+        index.write_text("old index")
+        for tool in ["tagr", "tagts"]:
+            self.command(tool, success=False)
+            self.assertEqual(index.read_text(), "old index")
+
+    def test_schk_distinguishes_clean_lint_and_invocation_failures(self):
+        self.stub("edittempsync", 'cat -- "$1"')
+        path = self.cwd / "-Book.sh"
+        path.write_text("#!/bin/bash\nexit 0\n")
+        self.assertIn("clean:", self.command("schk", "-s", "bash", path.name))
+        path.write_text("#!/bin/bash\necho $1\n")
+        self.assertIn("SC2086", self.command("schk", path.name, success=False))
+        self.assertNotIn("clean:", self.command("schk", "--bad-option", path.name, success=False))
+
+    def test_audio_conversions_preserve_the_stem_and_report_failures(self):
+        with wave.open(str(self.cwd / "-Book.wav"), "wb") as f:
+            f.setparams((1, 2, 16000, 0, "NONE", ""))
+            f.writeframes(bytes(3200))
+        for tool, src, dest in [
+            ("to_aac", "-Book.wav", "-Book.aac"),
+            ("aactoaacADTS", "-Book.aac", "-Book.adts.aac"),
+            ("to_16khzwav", "./-Book.wav", "-Book.16khz.wav"),
+        ]:
+            self.command(tool, "missing.wav", src, success=False)
+            self.assertGreater((self.cwd / dest).stat().st_size, 0)
+        self.assertEqual(list(self.cwd.glob(".*")), [])
+
+    def test_audio_converters_refuse_to_write_through_input_aliases(self):
+        self.stub("ffmpeg", "touch invoked")
+        track = self.cwd / "audio.aac"
+        track.write_bytes(b"original")
+        (self.cwd / "audio.adts.aac").symlink_to(track)
+        os.link(track, self.cwd / "audio.16khz.wav")
+        for tool in ["to_aac", "aactoaacADTS", "to_16khzwav"]:
+            self.command(tool, track.name, success=False)
+        self.assertFalse((self.cwd / "invoked").exists())
+        self.assertEqual(track.read_bytes(), b"original")
+
+    def test_audio_input_is_a_filename_even_with_a_protocol_prefix(self):
+        self.stub("ffmpeg", 'printf "%s" "$2" > input-name')
+        (self.cwd / "file:audio.wav").touch()
+        for tool in ["to_aac", "aactoaacADTS", "to_16khzwav"]:
+            self.command(tool, "file:audio.wav")
+            self.assertEqual((self.cwd / "input-name").read_text(), "./file:audio.wav")
+
+    def start_rebase(self):
+        self.env.update(GIT_AUTHOR_NAME="test", GIT_AUTHOR_EMAIL="test@local",
+                        GIT_COMMITTER_NAME="test", GIT_COMMITTER_EMAIL="test@local",
+                        GIT_SEQUENCE_EDITOR="edit-first")
+        self.stub("edit-first", """sed -i '1s/^pick /edit /' "$1" """)
+        self.command("git", "init", "-q")
+        self.command("git", "commit", "-qm", "base", "--allow-empty")
+        (self.cwd / "file").write_text("data")
+        self.command("git", "add", "file")
+        self.command("git", "commit", "-qm", "subject", "-m", "second paragraph")
+        self.command("git", "rebase", "-i", "HEAD^")
+        return self.command("git", "rev-parse", "HEAD").strip()
+
+    def test_rebase_saves_message_and_note_before_reset(self):
+        head = self.start_rebase()
+        self.command("git-split-rebase-commit", "-message file")
+        saved = (self.cwd / "-message file").read_text().strip()
+        self.assertEqual(saved, "subject\n\nsecond paragraph")
+        self.assertIn(saved, self.command("git", "notes", "show", head))
+        self.assertEqual(self.command("git", "log", "-1", "--format=%s").strip(), "base")
+        self.assertEqual((self.cwd / "file").read_text(), "data")
+
+    def test_rebase_does_not_reset_if_the_file_or_note_cannot_be_saved(self):
+        head = self.start_rebase()
+        self.command("git-split-rebase-commit", "missing/file", success=False)
+        self.command("git", "notes", "add", "-m", "existing", head)
+        self.command("git-split-rebase-commit", "-message", success=False)
+        self.assertEqual(self.command("git", "rev-parse", "HEAD").strip(), head)
+        self.assertEqual(self.command("git", "notes", "show", head).strip(), "existing")
+
+    def test_burniso_validates_before_write_and_stops_on_failure(self):
+        # Only the regular test file stands in for a block device. No sudo commands run.
+        self.env.update(ISO="-image.iso", DEV="-device")
+        image = self.cwd / "-image.iso"
+        device = self.cwd / "-device"
+        image.touch()
+        device.touch()
+        self.stub("lsblk", 'echo "$DEV"')
+        self.stub("sudo", 'echo "$*" >> calls; [[ $1 != "$FAIL" ]]')
+        script = '''
+test() {
+    if [[ $1 == -b && $2 == "$DEV" ]]; then builtin test -f "$2"
+    else builtin test "$@"; fi
+}
+source burniso
+'''
+        calls = self.cwd / "calls"
+        self.command("bash", "-c", script, success=False)
+        self.assertFalse(calls.exists())
+        image.write_bytes(b"iso")
+        self.env["FAIL"] = "dd"
+        self.command("bash", "-c", script, success=False)
+        self.assertEqual(calls.read_text().splitlines(), [f"dd if={image} of={device} bs=4M status=progress conv=fsync"])
+        self.env["FAIL"] = ""
+        self.command("bash", "-c", script)
+        self.assertIn(f"cmp -n 3 -- {image} {device}", calls.read_text().splitlines())
+
+    def test_installer_resolves_a_dash_leading_source(self):
+        # Redirect both system paths into the fixture and intercept privileged tools.
+        source = (REPO / "mirror4k-install-systemd").read_text()
+        for target in ("/usr/local/bin", "/etc/systemd/system"):
+            source = source.replace(target, str(self.cwd) + target)
+        (self.cwd / "installer").write_text(source)
+        (self.cwd / "--remove").write_text("requested script")
+        self.env["INSTALLER_LOG_FILE"] = "-log"
+        self.stub("id", "echo 0")
+        self.stub("systemctl", 'echo "$*" >> actions')
+        self.stub("install", '[[ $7 == -- ]] || exit 1; cp -- "$8" "$9"')
+        self.command("bash", "installer", "--", "--remove")
+        installed = self.cwd / "usr/local/bin/mirror4k"
+        self.assertEqual(installed.read_text(), "requested script")
+        self.assertNotIn("disable", (self.cwd / "actions").read_text())
+        self.assertTrue((self.cwd / "-log").exists())

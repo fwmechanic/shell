@@ -7,34 +7,43 @@ if [ $# -eq 0 ]; then
     exit 1
 fi
 
-# Loop through all command-line arguments
+status=0
 for input_file in "$@"; do
     # Check if the input file exists
     if [ ! -f "$input_file" ]; then
         echo "Error: File '$input_file' not found. Skipping."
+        status=1
         continue
     fi
 
     # Get the base name of the file (without any extension)
-    base_name=$(basename "$input_file")
+    base_name="${input_file##*/}"
     base_name="${base_name%.*}"
 
     # Set the output filename
-    output_file="${base_name}.adts.aac"
+    output_file="./${base_name}.adts.aac"
 
+    # FFmpeg compares path strings and can miss aliases of the input.
+    if [[ "$input_file" -ef "$output_file" ]]; then
+        echo "Input and output are the same file: $input_file" >&2
+        status=1
+        continue
+    fi
+    # A bare input such as file:track.wav otherwise selects an FFmpeg protocol.
+    if [[ $input_file != /* && ! ( $OSTYPE == msys* && $input_file == [a-zA-Z]:/* ) ]]; then
+        input_file="./$input_file"
+    fi
     echo "Converting $input_file to $output_file"
 
     # Perform the conversion
-    ffmpeg -i "$input_file" -c:a copy -bsf:a aac_adtstoasc "$output_file"
-
-    # Check if the conversion was successful
-    if [ $? -eq 0 ]; then
+    if ffmpeg -i "$input_file" -c:a copy -bsf:a aac_adtstoasc "$output_file"; then
         echo "Conversion complete for $input_file. Output file: $output_file"
     else
-        echo "Conversion failed for $input_file."
+        echo "Conversion failed for $input_file." >&2
+        status=1
     fi
 
     echo "-----------------------------------"
 done
 
-echo "All conversions completed."
+exit "$status"
