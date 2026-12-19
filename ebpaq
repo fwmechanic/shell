@@ -2,9 +2,21 @@
 
 # on Debian/Ubuntu, 7z can fail to extract .rar files if 7zip-rar helper package is not installed
 
-qf
-eb -q *.7z *.zip *.rar
-qf
-epall
-pdf_rename_with_copyright_year *.pdf
+shopt -s nullglob
+qf || exit 1
+archives=()
+for file in ./*.7z ./*.zip ./*.rar; do
+   # eb deliberately skips code archives.
+   [[ ${file,,} == *[_.]code.zip ]] && continue
+   archives+=("$file")
+done
+if (( ${#archives[@]} )); then
+   eb -q -- "${archives[@]}" || exit 1
+fi
+qf || exit 1
+epall || exit 1
+pdfs=(./*.pdf)
+if (( ${#pdfs[@]} )); then
+   pdf_rename_with_copyright_year "${pdfs[@]}" || exit 1
+fi
 qf

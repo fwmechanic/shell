@@ -10,36 +10,38 @@ def extract_years_from_pdf(file_path, max_valid_year):
     """
     Extracts all valid copyright years from the content of a PDF.
     """
-    try:
-        # Use hex escape for the (C) symbol
-        pdfgrep_command = [
-            "pdfgrep", "-iP",
-            r"(?:\xA9|copyright|\([cC]\))\s+.*\b\d{4}\b",
-            file_path
-        ]
-        result = subprocess.run(
-            pdfgrep_command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            env={"LC_ALL": "C.UTF-8"}  # Ensure UTF-8 handling
-        )
+    # Use hex escape for the (C) symbol
+    pdfgrep_command = [
+        "pdfgrep", "-iP", "--",
+        r"(?:\xA9|copyright|\([cC]\))\s+.*\b\d{4}\b",
+        file_path
+    ]
+    result = subprocess.run(
+        pdfgrep_command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={**os.environ, "LC_ALL": "C.UTF-8"}  # Ensure UTF-8 handling
+    )
 
-        # Debugging output
-        print(f"Command: {' '.join(pdfgrep_command)}")
-        print(f"stdout:\n{result.stdout}")
-        print(f"stderr:\n{result.stderr}")
+    # Debugging output
+    print(f"Command: {' '.join(pdfgrep_command)}")
+    print(f"stdout:\n{result.stdout}")
+    print(f"stderr:\n{result.stderr}")
 
-        # Extract valid 4-digit years from the output
-        years = []
-        for line in result.stdout.splitlines():
-            matches = re.findall(r"\b\d{4}\b", line)
-            print(f"Matched years in line: '{line}': {matches}")  # Debug matched years
-            years.extend(int(year) for year in matches if 1500 <= int(year) <= max_valid_year)
-        return years
-    except Exception as e:
-        print(f"Error processing {file_path}: {e}")
+    if result.returncode == 1:
         return []
+    if result.returncode:
+        raise OSError(f"pdfgrep exited with status {result.returncode}")
+
+    # Extract valid 4-digit years from the output
+    years = []
+    for line in result.stdout.splitlines():
+        matches = re.findall(r"\b\d{4}\b", line)
+        print(f"Matched years in line: '{line}': {matches}")  # Debug matched years
+        years.extend(int(year) for year in matches if 1500 <= int(year) <= max_valid_year)
+    return years
+
 
 def determine_largest_valid_year(years):
     """
@@ -167,6 +169,7 @@ def rename_file(file_path, largest_year):
         apply_renames(moves)
     except FileExistsError as error:
         print(f"Could not rename {filename}: {error}", file=sys.stderr)
+        return False
 
 
 def main(file_paths):
@@ -174,14 +177,21 @@ def main(file_paths):
     current_year = datetime.now().year
     max_valid_year = current_year + 1
 
+    status = 0
     for file_path in file_paths:
         # Ensure the file exists
         if not os.path.isfile(file_path):
-            print(f"File not found: {file_path}")
+            print(f"File not found: {file_path}", file=sys.stderr)
+            status = 1
             continue
 
         # Extract copyright years from the PDF content
-        years = extract_years_from_pdf(file_path, max_valid_year)
+        try:
+            years = extract_years_from_pdf(file_path, max_valid_year)
+        except (OSError, UnicodeError) as error:
+            print(f"Error processing {file_path}: {error}", file=sys.stderr)
+            status = 1
+            continue
         if not years:
             print(f"No copyright year found for {file_path}")
             continue
@@ -193,11 +203,13 @@ def main(file_paths):
             continue
 
         # Rename the file if necessary
-        rename_file(file_path, largest_year)
+        if rename_file(file_path, largest_year) is False:
+            status = 1
+    return status
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
         print("Usage: python rename_with_copyright_year.py <file1.pdf> [<file2.pdf> ...]")
         sys.exit(1)
 
-    main(sys.argv[1:])
+    sys.exit(main(sys.argv[1:]))

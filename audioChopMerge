@@ -13,23 +13,40 @@
 die() { printf %s "${@+$@$'\n'}" 1>&2 ; exit 1 ; }
 see() ( { set -x; } 2>/dev/null ; "$@" )
 
-# input files
-                                     test "$1"              || die "missing audio filename"
-audioFnm="$1"                      ; test -f "$audioFnm"    || die "not a (audio) file: $audioFnm"
-segmentsFnm="${audioFnm}.segments" ; test -f "$segmentsFnm" || die "not a (segments) file: $segmentsFnm"
+audioFnm=$1
+[[ -f $audioFnm ]] || die "Not an audio file: $audioFnm"
+if [[ $audioFnm != /* && ! ( $OSTYPE == msys* && $audioFnm == [a-zA-Z]:/* ) ]]; then
+   audioFnm="./$audioFnm"
+fi
+segmentsFnm="$audioFnm.segments"
+[[ -f $segmentsFnm ]] || die "Missing segments file: $segmentsFnm"
+concatinput="$audioFnm.ffmpegconcat"
+[[ ! $audioFnm -ef out.mp3 && ! $audioFnm -ef $concatinput ]] || die "Input aliases an output"
 
-concatinput="${audioFnm}.ffmpegconcat" ; rm -f "$concatinput" || die "not rm'd: $concatinput"  # we generate below
-
-while read -r start end label; do
-   printf '|%s| |%s| |%s| |%s|\n' "$audioFnm" "$start" "$end" "$label"
-   rm -f "${label}.mp3"
-   see ffmpeg -nostdin -i "$audioFnm" -ss "$start" -to "$end" -c copy "${label}.mp3"
-done < "$segmentsFnm"
-
-while read -r start end label; do
-  echo "file '$audioFnm'"
-  echo "inpoint $start"
-  echo "outpoint $end"
-done < "$segmentsFnm" > "$concatinput"
-
+# The concat demuxer resolves paths relative to the list file. Quote apostrophes
+# by closing the quoted string, escaping the apostrophe and reopening the string.
+name=${audioFnm##*/}
+[[ $name != *$'\n'* && $name != *$'\r'* ]] || die "Cannot put a line break in the concat list"
+escaped=${name//\'/\'\\\'\'}
+list=$(mktemp -- "${audioFnm%/*}/.concat.XXXXXXXX") || die "Cannot stage concat list"
+trap 'if [[ -f $list ]]; then unlink -- "$list"; fi' EXIT
+while read -r start end label || [[ -n $start ]]; do
+   [[ -n $start ]] || continue
+   [[ -n $end && -n $label ]] || die "Incomplete segment"
+   output="$label.mp3"
+   if [[ $output != /* && ! ( $OSTYPE == msys* && $output == [a-zA-Z]:/* ) ]]; then
+      output="./$output"
+   fi
+   [[ ! $output -ef $audioFnm && ! $output -ef $segmentsFnm ]] || die "Segment aliases input: $label"
+   (
+      segment=$(mktemp -- "${output%/*}/.segment.XXXXXXXX.mp3") || die "Cannot stage segment $label"
+      trap 'if [[ -f $segment ]]; then unlink -- "$segment"; fi' EXIT
+      see ffmpeg -nostdin -y -i "$audioFnm" -ss "$start" -to "$end" -c copy "$segment" &&
+         mv -T -- "$segment" "$output"
+   ) || die "Cannot write segment $label"
+   printf "file './%s'\ninpoint %s\noutpoint %s\n" "$escaped" "$start" "$end" >> "$list" ||
+      die "Cannot write concat list"
+done < "$segmentsFnm" || die "Cannot read $segmentsFnm"
+[[ -s $list ]] || die "No segments"
+mv -T -- "$list" "$concatinput" || die "Cannot write $concatinput"
 ffmpeg -f concat -safe 0 -i "$concatinput" -c copy out.mp3

@@ -11,6 +11,13 @@ test    "$2" || die "need at least 2 filenames"
 test -f "$1" || die "missing file $1"
 test -f "$2" || die "missing file $2"
 
-see "$qpdf" --empty --pages "$@" -- "output.pdf" || die "$qpdf [$outfnm] failed"
+# Leave QPDF page ranges intact.
+pages=()
+for file in "$@"; do
+   [[ $file == [-@]* ]] && file="./$file"
+   [[ ! $file -ef output.pdf ]] || die "Input aliases output.pdf"
+   pages+=("$file")
+done
 
+see "$qpdf" --empty --pages "${pages[@]}" -- output.pdf || die "$qpdf failed"
 echo "wrote output.pdf"

@@ -23,12 +23,15 @@ convert_to_pdf() (
    see "$ecbin" "$1" "$2" --output-profile=ipad --use-profile-size "${mpo}bottom=$mbotpts" "${mpo}left=$mpts" "${mpo}right=$mpts" "${mpo}top=$mpts"
    )
 
-do1file() {
+do1file() (
    local fnm="$1"
    if [[ ! -f "$fnm" ]]; then
       ((optq!=0)) || echo "$fnm does not name a file"
-      return
+      return 1
    fi
+   case "$fnm" in
+      -* | '!' | '(') fnm="./$fnm" ;;
+   esac
    local ext="${fnm##*.}"
    if [[ "$ext" && "${ext^^}" == "PDF" ]]; then  # don't try to convert a PDF to PDF
       ((optq!=0)) || echo "skipping: src is $ext '$fnm'"
@@ -41,39 +44,43 @@ do1file() {
       local sansext="${sanspath%.*}"            # ; echo "sansext=$sansext'"
       local srcfnm="$fnm"                       # ; echo "srcfnm=$srcfnm'"
       local tgtfnm="$fpath$sansext.medtype.pdf" # ; echo "tgtfnm=$tgtfnm'"
-      local probe_path="$srcfnm"
-      case "$probe_path" in
-         -* | '!' | '(') probe_path="./$probe_path" ;;
-      esac
-      if [[ -n "$(find -L "$probe_path" -maxdepth 0 -newermt "now" -print 2>/dev/null)" ]]; then
+      if [[ -n "$(find -L "$srcfnm" -maxdepth 0 -newermt "now" -print 2>/dev/null)" ]]; then
          ((optq!=0)) || echo "touching future srcfnm: $srcfnm"
-         touch -m -- "$srcfnm"
+         touch -m -- "$srcfnm" || return 1
       fi
       if ((!force)) && [[ -f "$tgtfnm" && ! "$tgtfnm" -ot "$srcfnm" ]]; then
          ((optq!=0)) || echo "skipping: tgtfnm exists '$tgtfnm'"
       else
          local logfnm="$fpath$sansext.log"      # ; echo "logfnm=$logfnm'"
-         if [[ -f "$logfnm"  ]]; then
+         if [[ -L $logfnm || $logfnm -ef $srcfnm || $tgtfnm -ef $srcfnm ]]; then
+            echo "Unsafe log or output path for $srcfnm" >&2
+            return 1
+         fi
+         if [[ -f "$logfnm" ]]; then
             local logver ; read -r logver < "$logfnm"
             if ((force)) || [[ "$logver" != "$ecbin_version" ]]; then
                ((optq!=0)) || echo "logver != ecbin_version: $logver != $ecbin_version"
-               rm -f "$logfnm"
+               unlink -- "$logfnm" || return 1
             fi
          fi
          if [[ -f "$logfnm" && "$logfnm" -nt "$srcfnm" ]]; then
-            ((optq!=0)) || echo "skipping: logfile exists '$tgtfnm'"
+            ((optq!=0)) || echo "skipping: logfile exists '$logfnm'"
+            return 1
          else
             echo "creating: $tgtfnm"
-            if >"$logfnm" 2>&1 convert_to_pdf "$srcfnm" "$tgtfnm"; then
-               # echo "log deleted"
-               rm -f "${logfnm:?}"
-            else
-               echo "FAILED: see '${logfnm}'"
+            local work
+            work=$(mktemp -d -- "${fpath}.ep.XXXXXXXX") || die "Cannot stage conversion"
+            trap 'find "$work" -depth -delete' EXIT
+            if ! convert_to_pdf "$srcfnm" "$work/result.pdf" > "$work/log" 2>&1 || [[ ! -s $work/result.pdf ]]; then
+               mv -T -- "$work/log" "$logfnm" || die "Cannot save $logfnm"
+               die "FAILED: see '$logfnm'"
             fi
+            mv -T -- "$work/result.pdf" "$tgtfnm" || die "Cannot save $tgtfnm"
+            if [[ -f $logfnm ]]; then unlink -- "$logfnm" || return 1; fi
          fi
       fi
    fi
-   }
+   )
 
 # parse options
 argerr() {  die "usage: $0 [-q] FILE..." ; }
@@ -87,6 +94,8 @@ while getopts "fqh" opt; do
 done
 shift "$((OPTIND-1))"  # shift so that $@, $1, etc. refer to the non-option arguments
 
+status=0
 for fnm in "$@"; do
-   do1file "$fnm"
+   do1file "$fnm" || status=1
 done
+exit "$status"

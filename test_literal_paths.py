@@ -1,3 +1,5 @@
+import base64
+import json
 import os
 from pathlib import Path
 import shutil
@@ -427,3 +429,291 @@ source burniso
         self.assertEqual(installed.read_text(), "requested script")
         self.assertNotIn("disable", (self.cwd / "actions").read_text())
         self.assertTrue((self.cwd / "-log").exists())
+
+    def test_ebook_batch_passes_only_existing_files_and_stops_on_error(self):
+        self.stub("qf", "echo qf >> calls")
+        for step in ("eb", "ep", "pdf_rename_with_copyright_year"):
+            self.stub(step, f'echo "{step} $*" >> calls; [[ $FAIL != {step} ]]')
+        calls = self.cwd / "calls"
+        self.command("ebpaq")
+        self.assertEqual(calls.read_text().splitlines(), ["qf"] * 3)
+        for name in ("-Book.zip", "Book_CODE.zip", "-Book.mobi", "-Book.pdf"):
+            (self.cwd / name).touch()
+        expected = ["qf", "eb -q -- ./-Book.zip", "qf", "ep -q -- ./-Book.mobi",
+                    "pdf_rename_with_copyright_year ./-Book.pdf", "qf"]
+        for step, count in (("eb", 2), ("ep", 4), ("pdf_rename_with_copyright_year", 5), ("", 6)):
+            self.env["FAIL"] = step
+            calls.write_text("")
+            self.command("ebpaq", success=not step)
+            self.assertEqual(calls.read_text().splitlines(), expected[:count])
+
+    def test_pdf_year_distinguishes_no_match_from_pdfgrep_failure(self):
+        self.stub("pdfgrep", '''
+[[ $2 == -- ]] || exit 3
+case $4 in
+    -none.pdf) exit 1 ;;
+    -error.pdf) echo "Copyright 2000"; exit 2 ;;
+    -book.pdf) echo "Copyright 2001" ;;
+    *) exit 4 ;;
+esac''')
+        for name in ("-none.pdf", "-error.pdf", "-book.pdf"):
+            (self.cwd / name).touch()
+        tool = "pdf_rename_with_copyright_year"
+        self.assertIn("No copyright year", self.command(tool, "-none.pdf"))
+        out = self.command(tool, "-error.pdf", "-book.pdf", success=False)
+        self.assertNotIn("No copyright year", out)
+        self.assertTrue((self.cwd / "-error.pdf").exists())
+        self.assertTrue((self.cwd / "-book.2001.pdf").exists())
+
+    def test_ep_does_not_publish_a_failed_conversion(self):
+        self.stub("ebook-convert", '''
+if [[ $1 == --version ]]; then echo "test"; exit 0; fi
+[[ $1 != -* && $2 != -* ]] || exit 2
+cp -- "$1" "$2" || exit 3
+[[ $1 != *bad.epub ]]''')
+        for name in ("-bad.epub", "-good.epub"):
+            (self.cwd / name).write_text("book")
+        self.command("ep", "--", "-bad.epub", "-good.epub", success=False)
+        self.assertEqual((self.cwd / "-good.medtype.pdf").read_text(), "book")
+        self.assertFalse((self.cwd / "-good.log").exists())
+        self.assertTrue((self.cwd / "-bad.log").exists())
+        self.assertFalse((self.cwd / "-bad.medtype.pdf").exists())
+
+    def test_xhst_protects_the_url_basename_and_only_caches_success(self):
+        (self.cwd / ".dlcache").mkdir()
+        (self.cwd / ".dlcache/-Story").write_text("story")
+        self.stub("curl", "exit 99")
+        self.stub("tidy", 'cat "${!#}"; exit 1')
+        self.stub("xml", "cat")
+        self.stub("ep", '[[ $1 == -- && $2 == ./-Story.html && -f $2 && ! $FAIL ]]')
+        args = ("bash", str(REPO / "xhst"), "https://example.invalid/-Story")
+        self.env["FAIL"] = "1"
+        self.command(*args, success=False)
+        result = self.cwd / ".gencache/-Story.html"
+        self.assertFalse(result.exists())
+        self.env["FAIL"] = ""
+        self.command(*args)
+        self.assertIn("story", result.read_text())
+
+    def test_audio_tools_keep_the_directory_and_report_failed_items(self):
+        self.stub("ffmpeg", '''
+[[ $1 == -i && $2 != -* && -f $2 && ${!#} != -* ]] || exit 2
+if [[ $* == *volumedetect* ]]; then
+    echo "mean_volume: -14.0 dB" >&2
+    [[ $2 != *bad* ]]
+else
+    [[ $2 != *bad* ]] && cp -- "$2" "${!#}"
+fi''')
+        folder = self.cwd / "-dir"
+        folder.mkdir()
+        (self.cwd / "-bad.wav").write_text("bad")
+        (folder / "-good.wav").write_text("good")
+        for tool, output in (("tomp3", "-good.mp3"), ("normvol", "-good_normvol.wav"),
+                             ("tomp3normvol", "-good_normvol.mp3")):
+            self.command(tool, "-bad.wav", "-dir/-good.wav", success=False)
+            self.assertEqual((folder / output).read_text(), "good")
+            self.assertFalse(any(self.cwd.glob("-bad*mp3")))
+            self.assertFalse((self.cwd / "-bad_normvol.wav").exists())
+
+    def test_tomp4_publishes_before_deleting_and_keeps_failed_input(self):
+        self.stub("ffmpeg", '''
+[[ $4 != -* && -f $4 && ${!#} != -* ]] || exit 2
+cp -- "$4" "${!#}" || exit 3
+[[ $4 != *bad* ]]''')
+        for name in ("-bad.wav", "-good.wav"):
+            (self.cwd / name).write_text("audio")
+        (self.cwd / "-bad.mp4").write_text("previous")
+        self.command("tomp4", "-f", "--", "-bad.wav", "-good.wav", success=False)
+        self.assertEqual((self.cwd / "-bad.mp4").read_text(), "previous")
+        self.assertTrue((self.cwd / "-bad.log").exists())
+        self.assertTrue((self.cwd / "-bad.wav").exists())
+        self.assertFalse((self.cwd / "-good.wav").exists())
+        self.assertEqual((self.cwd / "-good.mp4").read_text(), "audio")
+        self.command("tomp4", "--", "-good.mp4")
+
+    def test_segments_protect_labels_and_stop_before_a_failed_merge(self):
+        self.stub("ffmpeg", '''
+if [[ $2 == concat ]]; then
+   cp -- "$6" out.mp3
+else
+   [[ ${!#} != -* && ! $FAIL ]] && echo segment > "${!#}"
+fi''')
+        folder = self.cwd / "-dir"
+        folder.mkdir()
+        name = "-dir/-it's.mp3"
+        (self.cwd / name).write_text("audio")
+        (self.cwd / (name + ".segments")).write_text("0 1 -first")
+        self.env["FAIL"] = "1"
+        self.command("audioChopMerge", name, success=False)
+        self.assertFalse((self.cwd / "out.mp3").exists())
+        self.env["FAIL"] = ""
+        self.command("audioChopMerge", name)
+        self.assertEqual((self.cwd / "-first.mp3").read_text(), "segment\n")
+        self.assertEqual((self.cwd / "out.mp3").read_text(),
+                         "file './-it'\\''s.mp3'\ninpoint 0\noutpoint 1\n")
+
+    def test_eob_tools_check_pdfgrep_before_moving_the_input(self):
+        self.stub("pdfgrep", '''
+[[ $2 == -- && -f $4 ]] || exit 3
+case "$3" in
+    Detail*) echo "2:start" ;;
+    Understanding*) echo "4:end" ;;
+    *) exit 4 ;;
+esac
+[[ $FAIL != grep ]] || exit 2''')
+        self.stub("qpdf", """
+[[ $1 != -* && ${!#} != -* ]] || exit 2
+if [[ $FAIL == pages && $2 == --pages ]]; then exit 1; fi
+cp -- "$1" "${!#}" """)
+        self.stub("mv", '[[ $FAIL != backup ]] && exec /usr/bin/mv "$@"')
+        self.stub("rename_ambetter_eob", '[[ $1 == -- && -f $2 && $FAIL != rename ]]')
+        for tool in ("ambetter_eob_fix", "ambetter_eob_fix_2024"):
+            folder = self.cwd / ("-" + tool)
+            folder.mkdir()
+            name = folder.name + "/-claim.pdf"
+            (self.cwd / name).write_text("claim")
+            for failure in ("grep", "rename", "pages", "backup"):
+                self.env["FAIL"] = failure
+                self.command(tool, name, success=False)
+                self.assertTrue((self.cwd / name).exists())
+                self.assertFalse((folder / "backup/-claim.pdf").exists())
+                for directory in ("origrot", "reduced"):
+                    self.assertFalse((folder / directory / "-claim.pdf").exists())
+                if failure == "grep":
+                    self.assertFalse((folder / "reduced").exists())
+            self.env["FAIL"] = ""
+            self.command(tool, name)
+            self.assertEqual((folder / "backup/-claim.pdf").read_text(), "claim")
+
+    def test_perl_eob_renamer_checks_pdfgrep_status_and_accepts_dashes(self):
+        self.stub("pdfgrep", '''
+[[ $2 == -- && -f $4 ]] || exit 3
+echo "$4" >> paths
+echo "invalid data"
+exit 2''')
+        (self.cwd / "-claim.pdf").touch()
+        self.command("rename_ambetter_eob", "-claim.pdf", success=False)
+        self.command("rename_ambetter_eob", "--", "-claim.pdf", success=False)
+        self.assertEqual((self.cwd / "paths").read_text().splitlines(), ["./-claim.pdf", "-claim.pdf"])
+
+    def test_rotate_retains_the_original_on_failure_and_backup_collision(self):
+        self.stub("qpdf", '''
+[[ $2 != -* && $3 != -* ]] || exit 1
+echo rotated > "$3"
+[[ ! $FAIL ]]''')
+        source = self.cwd / "-old.pdf"
+        backup = self.cwd / "-old_orig.pdf"
+        source.write_text("original")
+        self.env["FAIL"] = "1"
+        self.command("rotpdf", "cw", "./-old.pdf", success=False)
+        self.assertEqual(source.read_text(), "original")
+        self.assertFalse(backup.exists())
+        self.env["FAIL"] = ""
+        self.command("rotpdf", "cw", "-old.pdf")
+        self.command("rotpdf", "cw", "-old.pdf", success=False)
+        self.assertEqual(source.read_text(), "rotated\n")
+        self.assertEqual(backup.read_text(), "original")
+
+    def test_pdf_word_tools_use_private_page_lists_and_preserve_neighbors(self):
+        self.stub("pdftotext", '''
+[[ $2 != -* && -f $2 && ! $FAIL ]] || exit 1
+cat < "$2"''')
+        self.stub("pdftoppm", '''
+[[ $4 != -* && -f $4 ]] || exit 1
+echo ten > "$5-10.pbm"
+echo two > "$5-2.pbm"''')
+        self.stub("tesseract", '''
+while IFS= read -r page; do cat < "$page"; done < "$3" > "$4.pdf"''')
+        self.stub("hunspell", '[[ ${!#} != -* ]] && cat < "${!#}"')
+        folder = self.cwd / "-folder"
+        folder.mkdir()
+        name = "-folder/-[scan].pdf"
+        neighbor = folder / "-[scan]_monocr-pg-not-mine"
+        neighbor.write_text("keep")
+        (self.cwd / name).touch()
+        self.command("pdfcreatesearchable", "--", name)
+        self.assertEqual(neighbor.read_text(), "keep")
+        self.assertEqual((folder / "-[scan]_monocr.pdf").read_text(), "two\nten\n")
+        self.assertFalse(list(folder.glob(".ocr.*")))
+        self.command("pdfbadwordpct", "--", "-folder/-[scan]_monocr.pdf")
+        self.assertEqual((folder / "-[scan]_monocr.badwords").read_text(), "ten\ntwo\n")
+        self.env["FAIL"] = "1"
+        for tool in ("pdfbadwordpct", "pdfcreatesearchable"):
+            self.command(tool, "--", "-folder/-[scan]_monocr.pdf", success=False)
+
+    def test_qpdf_protects_each_filename_and_preserves_page_ranges(self):
+        body = '''
+case $1 in
+   --empty) [[ $* == "--empty --pages ./-a.pdf ./-b.pdf 1 -- output.pdf" ]] ;;
+   --show-npages) echo 2; [[ ! $FAIL ]] ;;
+   ./-a.pdf) [[ $2 == --pages && $4 == 1 && $5 == ./-b.pdf && $6 == 1 && $7 == -- ]] &&
+             echo pages > "${!#}" ;;
+   *) exit 3 ;;
+esac'''
+        self.stub("qpdf", body)
+        self.stub("qpdf-latest-x86_64.AppImage", body)
+        for name in ("-a.pdf", "-b.pdf"):
+            (self.cwd / name).touch()
+        self.command("catpdfs", "-a.pdf", "-b.pdf", "1")
+        args = ("cutpdf", "-a.pdf", "1", "-b.pdf", "1")
+        result = self.cwd / "-a_cut1L2.pdf"
+        self.env["FAIL"] = "1"
+        self.command(*args, success=False)
+        self.assertFalse(result.exists())
+        self.env["FAIL"] = ""
+        self.command(*args)
+        self.assertEqual(result.read_text(), "pages\n")
+
+    def test_attachment_listing_and_extraction_failures_preserve_output(self):
+        self.stub("qpdf-latest-x86_64.AppImage", '''
+[[ $2 == ./-a.pdf ]] || exit 2
+case $1 in
+    --list-attachments) echo "a track.mp3 -> 4,0"; [[ $FAIL != list ]] ;;
+    "--show-attachment=a track.mp3") echo audio; [[ $FAIL != extract ]] ;;
+    *) exit 3 ;;
+esac''')
+        (self.cwd / "-a.pdf").touch()
+        output = self.cwd / "-a.mp3"
+        output.write_text("previous")
+        for stage in ("list", "extract", ""):
+            self.env["FAIL"] = stage
+            self.command("extract_mp3_from_pdf", "-a.pdf", success=not stage)
+            self.assertEqual(output.read_text(), "previous" if stage else "audio\n")
+
+    def test_ghostscript_receives_a_path_and_failures_propagate(self):
+        self.stub("gs", '[[ ${!#} == ./-a.pdf && ! $FAIL ]]')
+        (self.cwd / "-a.pdf").touch()
+        for tool in ("pdf_reduce_screen", "pdf_reduce_ebook", "pdf_to_letter"):
+            self.env["FAIL"] = ""
+            self.command(tool, "-a.pdf")
+            self.env["FAIL"] = "1"
+            self.command(tool, "-a.pdf", success=False)
+
+    def test_media_requests_use_literal_bytes_and_stop_on_encoding_failure(self):
+        self.stub("curl", '''
+while [[ $# -gt 0 ]]; do
+    if [[ $1 == -d ]]; then printf '%s' "$2" > request; exit 0; fi
+    shift
+done
+exit 1''')
+        self.stub("jq", "exit 0")
+        self.env["OPENAI_API_KEY"] = "fixture"
+        data = bytes(range(16))
+        request = self.cwd / "request"
+        for tool, name in (("ask-image", "-pic.jpg"), ("audio-ask", "-clip.pcm")):
+            (self.cwd / name).write_bytes(data)
+            self.command(tool, name, "query")
+            payload = json.loads(request.read_text())
+            if tool == "ask-image":
+                url = payload["input"][0]["content"][1]["image_url"]
+                self.assertEqual(base64.b64decode(url.split(",")[1]), data)
+            else:
+                audio = payload["messages"][0]["content"][1]["input_audio"]["data"]
+                self.assertEqual(base64.b64decode(audio), (self.cwd / "output.wav").read_bytes())
+                with wave.open(str(self.cwd / "output.wav")) as wav:
+                    self.assertEqual(wav.readframes(wav.getnframes()), data)
+        request.write_text("untouched")
+        self.stub("base64", "echo partial; exit 1")
+        for tool, name in (("ask-image", "-pic.jpg"), ("audio-ask", "-clip.pcm")):
+            self.command(tool, name, "query", success=False)
+            self.assertEqual(request.read_text(), "untouched")

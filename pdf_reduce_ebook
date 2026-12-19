@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
 
+input=$1
+[[ -f $input && ! $input -ef output.pdf ]] || { echo "Invalid input: $input" >&2; exit 1; }
+[[ $input == [-@%]* ]] && input="./$input"
+
 gs -sDEVICE=pdfwrite \
    -dCompatibilityLevel=1.4 \
    -dPDFSETTINGS=/ebook \
    -dNOPAUSE -dQUIET -dBATCH \
    -sOutputFile=output.pdf \
-   "$1"
+   "$input"

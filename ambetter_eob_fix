@@ -6,7 +6,12 @@
 die() { printf %s "${@+$@$'\n'}" 1>&2 ; exit 1 ; }
 see() ( { set -x; } 2>/dev/null ; "$@" ) ;
 
-qpdf="qpdf-latest-x86_64.AppImage"  # AppImage version "installed" to get latest release from https://github.com/qpdf/qpdf/releases/
+rotate=0
+if [[ $1 == --rotate-2024 && $2 == -- ]]; then
+   rotate=1
+   shift 2
+fi
+
 qpdf="qpdf"     # apt-installed version
 
 command -v "$qpdf" > /dev/null || die "$qpdf needs to be installed"
@@ -15,45 +20,79 @@ command -v "pdfgrep" > /dev/null || die "pdfgrep needs to be installed"
 firstgrepstr="Detail for Claims Processed on this Explanation of Benefits \(EOB\)"
 lastgrepstr="Understanding your Annual Deductible and Out-of-Pocket Limits"
 
-pdfgrep_pgnum() ( pdfgrep -nm1 "$1" "$2" | cut -d: -f1 )
+pdfgrep_pgnum() {
+   local match page
+   match=$(pdfgrep -nm1 -- "$1" "$2") || return 1
+   page=${match%%:*}
+   [[ $page =~ ^[1-9][0-9]*$ ]] || return 1
+   printf '%s\n' "$page"
+}
+
+# Publish only complete, renamed PDFs. Keep a link to each new file until
+# backup succeeds so a failed batch item can roll back just its own files.
+# shellcheck disable=SC2317  # Invoked by the EXIT trap in do1file.
+cleanup() {
+   local i
+   if [[ -e $fullname || -L $fullname ]]; then
+      for i in "${!published[@]}"; do
+         if [[ ${published[i]} -ef ${staged[i]} ]]; then
+            unlink -- "${published[i]}" || echo "Cannot undo ${published[i]}" >&2
+         fi
+      done
+   fi
+   find "$work" -depth -delete
+}
 
 do1file() (
    fullname="$1"
    test -f "$fullname" || die "not a file: $fullname"
-   dirname="$(dirname -- "${fullname}")"    # ; echo "dirname   $dirname"
-   filename="$(basename -- "${fullname}")"  # ; echo "filename  $filename"
-   extension="${filename##*.}"              # ; echo "extension $extension"
-   basename="${filename%.*}"                # ; echo "basename  $basename"
-   # logical parameters:
-   outdnm="$dirname/reduced" ; test -d "$outdnm" || mkdir -p "$outdnm"  # where reduced+rotated version of original file is created
-   bakdnm="$dirname/backup"  ; test -d "$bakdnm" || mkdir -p "$bakdnm"  # where original file is moved
+   [[ $fullname == [-@]* || $fullname != */* ]] && fullname="./$fullname"
+   dirname="${fullname%/*}"
+   filename="${fullname##*/}"
+   bakdnm="$dirname/backup"
+   [[ ! -e $bakdnm/$filename && ! -L $bakdnm/$filename ]] || die "Backup already exists for $fullname"
 
    echo "fullname=$fullname"
-   firstpg="$(pdfgrep_pgnum "$firstgrepstr" "$fullname")" # ; echo "firstpg=$firstpg"
-   (( firstpg > 0 )) || die "invalid firstpg ($firstpg) in $fullname"
-   lastpg="$(pdfgrep_pgnum "$lastgrepstr" "$fullname")"   # ; echo "lastpg=$lastpg"
-   (( lastpg > 0 )) || die "invalid lastpg ($lastpg) in $fullname"
+   firstpg="$(pdfgrep_pgnum "$firstgrepstr" "$fullname")" || die "Cannot find first page in $fullname"
+   lastpg="$(pdfgrep_pgnum "$lastgrepstr" "$fullname")" || die "Cannot find last page in $fullname"
    (( firstpg < lastpg )) || die "not enough pages ($firstpg < $lastpg) in $fullname"
-   # BAFFLINGLY, pdfgrep output VARIES DEPENDING ON INPUT FILE PAGE ROTATION(!!!).
-   # So a prerequisite for renaming the original file using `rename_ambetter_eob`
-   # (which was developed and tested on "reduced+rotated" files) is to create a
-   # correctly-rotated version of the original file (i.e. one removing no pages)
-   # and run `rename_ambetter_eob` on it (successfully)!  Goofy but it works.
+   work=$(mktemp -d -- "$dirname/.eob.XXXXXXXX") || die "Cannot stage EOB"
+   staged=() published=()
+   trap cleanup EXIT
+   mkdir -p -- "$bakdnm" "$work/reduced" || die "Cannot create output directories"
 
-   if false; then
-     # 20250110_1009 Fri rotation now unnecessary as late in 2024 Ambetter came to their senses
-     rotdnm="$dirname/origrot" ; test -d "$rotdnm" || mkdir -p "$rotdnm"  # where rotated version of original file is created
-     see "$qpdf" "$fullname" --rotate=+90:2-$lastpg -- "$rotdnm/$filename" || die "$qpdf [rotdnm] failed"
-     see rename_ambetter_eob "$rotdnm/$filename"
-     see "$qpdf" "$fullname" --pages . "$firstpg"-"$lastpg" -- --rotate=+90 "$outdnm/$filename" || die "$qpdf [outdnm] failed"
+   # Older EOBs need rotation before pdfgrep can read the claims correctly.
+   kinds=(reduced)
+   rotation=()
+   if (( rotate )); then
+      mkdir -- "$work/origrot" || die "Cannot stage rotation"
+      see "$qpdf" "$fullname" "--rotate=+90:2-$lastpg" -- "$work/origrot/$filename" || die "Rotation failed"
+      see rename_ambetter_eob -- "$work/origrot/$filename" || die "Cannot rename rotated PDF"
+      kinds+=(origrot)
+      rotation=(--rotate=+90)
    fi
+   see "$qpdf" "$fullname" --pages . "$firstpg-$lastpg" -- "${rotation[@]}" "$work/reduced/$filename" ||
+      die "Page reduction failed"
+   see rename_ambetter_eob -- "$work/reduced/$filename" || die "Cannot rename reduced PDF"
 
-   see "$qpdf" "$fullname" --pages . "$firstpg"-"$lastpg" -- "$outdnm/$filename" || die "$qpdf [outdnm] failed"
-   see rename_ambetter_eob "$outdnm/$filename"
-   see mv -n "$fullname" "$bakdnm/$filename" || die "backup move failed"
+   shopt -s dotglob nullglob
+   for kind in "${kinds[@]}"; do
+      files=("$work/$kind"/*)
+      [[ ${#files[@]} == 1 && -f ${files[0]} ]] || die "Expected one $kind PDF"
+      result=${files[0]}
+      dest="$dirname/$kind/${result##*/}"
+      mkdir -p -- "${dest%/*}" || die "Cannot create output directory"
+      ln -T -- "$result" "$dest" || die "Cannot publish $dest"
+      staged+=("$result")
+      published+=("$dest")
+   done
+   see mv -nT -- "$fullname" "$bakdnm/$filename" || die "backup move failed"
+   [[ ! -e $fullname && ! -L $fullname ]] || die "backup move skipped"
    )
 
-[[ "$1" ]] || echo "missing name of file(s) to rotate"
+[[ "$1" ]] || die "missing PDF filename"
+status=0
 for fnm in "$@"; do
-   do1file "$fnm"
+   do1file "$fnm" || status=1
 done
+exit "$status"

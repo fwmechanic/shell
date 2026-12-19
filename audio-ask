@@ -54,6 +54,7 @@ le32() {
 
 # 1) Path to raw PCM
 INFILE="$1"
+if [[ $INFILE == -* ]]; then INFILE="./$INFILE"; fi
 
 # 2) WAV parameters (must match your raw PCM data exactly).
 SAMPLERATE=24000
@@ -61,7 +62,9 @@ CHANNELS=1
 BITDEPTH=16
 
 # 3) Sizes for header fields
-DATA_SIZE=$(stat -c%s "$INFILE")          # raw PCM bytes
+[[ ! $INFILE -ef output.wav && ! $INFILE -ef response.json ]] || die "Input aliases an output file"
+DATA_SIZE=$(stat -Lc%s -- "$INFILE")          # raw PCM bytes
+[[ $DATA_SIZE -gt 0 ]] || die "Empty audio: $INFILE"
 RIFF_SIZE=$((DATA_SIZE + 36))             # file size minus the first 8 bytes
 BLOCK_ALIGN=$((CHANNELS * BITDEPTH / 8))
 BYTE_RATE=$((SAMPLERATE * BLOCK_ALIGN))
@@ -83,11 +86,12 @@ BYTE_RATE=$((SAMPLERATE * BLOCK_ALIGN))
   printf '%b' "$(le32 "$DATA_SIZE")"      # 4-byte data-size
 
   # Lastly, your raw PCM
-  cat "$INFILE"
+  cat < "$INFILE"
 } > output.wav
 
 # read back in base64 format for incorporation into json (bash strings CANNOT contain binary data)
-WAV_B64="$(base64 -w 0 "output.wav")"
+WAV_B64=$(base64 -w 0 < output.wav) || die "Cannot encode output.wav"
+[[ -n $WAV_B64 ]] || die "Empty audio encoding"
 
 # 5) Print the final Base64 to stdout (or do whatever you like with it)
 # echo "$WAV_B64"

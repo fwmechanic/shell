@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
-ep -q ./*.epub
-ep -q ./*.azw[34]
-ep -q ./*.mobi
-ep -q ./*.chm
-ep -q ./*.fb2
+shopt -s nullglob
+books=(./*.epub ./*.azw[34] ./*.mobi ./*.chm ./*.fb2)
+if (( ${#books[@]} )); then
+   ep -q -- "${books[@]}"
+fi

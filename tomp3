@@ -15,9 +15,18 @@
 # see %~dp0mergemp3 for windows ffmpeg download links
 
 do1file() (
-   ffmpeg -i "$1" -f mp3 -q:a 0 "${1%.*}".mp3
-   )
+   fnm=$1
+   if [[ $fnm != /* && ! ( $OSTYPE == msys* && $fnm == [a-zA-Z]:/* ) ]]; then
+      fnm="./$fnm"
+   fi
+   filename=${fnm##*/}
+   output="${fnm%/*}/${filename%.*}.mp3"
+   [[ -f $fnm && ! $fnm -ef $output ]] || { echo "Invalid input: $fnm" >&2; exit 1; }
+   ffmpeg -i "$fnm" -f mp3 -q:a 0 "$output"
+)
 
+status=0
 for fnm in "$@"; do
-   do1file "$fnm"
+   do1file "$fnm" || status=1
 done
+exit "$status"

@@ -16,6 +16,11 @@ use Getopt::Long;
 
 # Parse command line options
 my $debug = 0;  # Default to debug off
+# Protect existing dash-leading filenames before Getopt parses them.
+for (@ARGV) {
+   last if $_ eq '--';
+   $_ = "./$_" if /^-/ && -f $_;
+}
 GetOptions("debug|d" => \$debug) or die "Usage: $0 [-d] pdf-file ...\n";
 
 # Define the base pattern
@@ -57,11 +62,11 @@ sub process_file {
 
    # Run pdfgrep and capture all output first
    warn "DEBUG: Raw pdfgrep output:\n" if $debug;
-   open(my $grep, "-|", "pdfgrep", "-P", $PDFGREP_PATTERN, $pdf_file)
+   open(my $grep, "-|", "pdfgrep", "-P", "--", $PDFGREP_PATTERN, $pdf_file)
        or die "Failed to run pdfgrep: $!";
    my @lines = <$grep>;
    warn join("", @lines) if $debug;
-   close($grep);
+   close($grep) or die "pdfgrep failed for $pdf_file (status $?)\n";
 
    # Now process the captured lines
    for my $line (@lines) {
@@ -122,7 +127,7 @@ sub process_file {
    push @errors, "No claims found" unless %claims;
 
    # Validate member ID exists in mapping
-   if (!exists $MEMBER_TO_INITIAL{$member_id}) {
+   if (defined $member_id && !exists $MEMBER_TO_INITIAL{$member_id}) {
        push @errors, "Member ID $member_id not found in mapping table";
    }
 
@@ -135,7 +140,7 @@ sub process_file {
    # If we have errors, report them and return
    if (@errors) {
        warn "$pdf_file: " . join("\n\t", @errors) . "\n";
-       return;
+       return 0;
    }
 
    # Sort claims by service date and then by claim number for stability
@@ -161,20 +166,25 @@ sub process_file {
    my $current_base = basename($pdf_file);
    if ($new_name eq $current_base) {
        warn "$pdf_file: Already has correct name\n";
-       return;
+       return 1;
    }
 
    my $dir = dirname($pdf_file);
    my $new_path = "$dir/$new_name";
 
-   if (-e $new_path) {
+   if (-e $new_path || -l $new_path) {
        warn "$pdf_file: Target file $new_path already exists, skipping\n";
-       return;
+       return 0;
    }
 
    rename($pdf_file, $new_path);
    warn "$pdf_file -> $new_path\n";
+   return 1;
 }
 
 die "Usage: $0 [-d] pdf-file ...\n" unless @ARGV;
-process_file($_) for @ARGV;
+my $status = 0;
+for (@ARGV) {
+   $status = 1 unless process_file($_);
+}
+exit $status;

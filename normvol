@@ -7,44 +7,38 @@
 
 die() { printf %s "${@+$@$'\n'}" 1>&2 ; exit 1 ; }
 
-command -v ffmpeg || die "ffmpeg not in PATH"
+set -o pipefail
+command -v ffmpeg >/dev/null || die "ffmpeg not in PATH"
 
 read_mean_volume_neg_db() (
    ffmpeg -i "$1" -vn -sn -dn -af "volumedetect" -f null /dev/null 2>&1 >/dev/null | perl -lne '/mean_volume: \-(\d+)\.\d+ dB/ && print $1'
    )
 
 normvol_to_mp3() (
-   # set -x
-
-   fnm="$1"  # ; echo "fnm=$1'"
-   [[ -f "$fnm" ]] || die "$fnm is not a file"
-
-   # break down $fnm:
-   fpath=""
-   if [[ $fnm == */* ]]; then
-      fpath="${fnm%/*}/"
-      cd "$fpath" || die "cd to $fpath failed"
-   fi                                   # ; echo "fpath=$fpath'"
-
-   sanspath="${1##*/}"       #  ; echo "sanspath=$sanspath'"    # https://stackoverflow.com/a/965069
-   ext="${sanspath##*.}"     #  ; echo "ext=$ext'"
-   sansext="${sanspath%.*}"  #  ; echo "sansext=$sansext'"
-
-   outfnm="${sansext}_normvol.$ext"
-   [[ -f "$outfnm" && "$outfnm" -nt "$1" ]] && die "exists $outfnm"
-   meanvol="$(read_mean_volume_neg_db "$1")" || die "read_mean_volume_neg_db failed on $1"
-   dbadj=$(( meanvol / 2 ))
+   fnm=$1
+   if [[ $fnm != /* && ! ( $OSTYPE == msys* && $fnm == [a-zA-Z]:/* ) ]]; then
+      fnm="./$fnm"
+   fi
+   [[ -f $fnm ]] || die "Not a file: $fnm"
+   filename=${fnm##*/}
+   ext=${filename##*.}
+   outfnm="${fnm%/*}/${filename%.*}_normvol.$ext"
+   [[ ! $fnm -ef $outfnm ]] || die "Input aliases $outfnm"
+   [[ -f "$outfnm" && "$outfnm" -nt "$fnm" ]] && die "exists $outfnm"
+   meanvol="$(read_mean_volume_neg_db "$fnm")" || die "Cannot measure $fnm"
+   [[ $meanvol =~ ^[0-9]+$ ]] || die "No volume measurement for $fnm"
+   dbadj=$(( 10#$meanvol / 2 ))
    printf "+%3ddB %s\n" "$dbadj" "$outfnm"
    if (( dbadj > 0 )); then
-      ffmpeg -i "$1" -y -f "$ext" -q:a 0 -af "volume=${dbadj}dB" "$outfnm" 2> /dev/null || die "normvol failed on $1"
+      ffmpeg -i "$fnm" -y -f "$ext" -q:a 0 -af "volume=${dbadj}dB" "$outfnm" 2> /dev/null || die "normvol failed on $fnm"
    fi
    )
 
+status=0
 for fnm in "$@"; do
-   if [[ -f "$fnm" ]]; then
-      case "$fnm" in
-         *_normvol.*)  echo "!recnv $fnm" ;;
-         *)            normvol_to_mp3 "$fnm" ;;
-      esac
-   fi
+   case "${fnm##*/}" in
+      *_normvol.*) echo "!recnv $fnm" ;;
+      *) normvol_to_mp3 "$fnm" || status=1 ;;
+   esac
 done
+exit "$status"

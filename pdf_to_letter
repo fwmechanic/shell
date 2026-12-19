@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
 
+input=$1
+[[ -f $input && ! $input -ef output.pdf ]] || { echo "Invalid input: $input" >&2; exit 1; }
+[[ $input == [-@%]* ]] && input="./$input"
+
 gs \
   -sDEVICE=pdfwrite \
   -dCompatibilityLevel=1.4 \
@@ -8,4 +12,4 @@ gs \
   -dFIXEDMEDIA \
   -dPDFFitPage \
   -c "<</BeginPage{gsave 0.9 0.9 0.9 setrgbcolor clippath fill grestore}>> setpagedevice" \
-  -f "$1"
+  -f "$input"

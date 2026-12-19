@@ -16,19 +16,23 @@
 
 die() { printf %s "${@+$@$'\n'}" 1>&2 ; exit 1 ; }
 
+set -o pipefail
 [[ "$1" ]] || die "missing URL param(s)"
 
-dlcache="./.dlcache"   ; mkdir -p "$dlcache"
-gencache="./.gencache" ; mkdir -p "$gencache"
+dlcache="./.dlcache"   ; mkdir -p "$dlcache" || die "Cannot create $dlcache"
+gencache="./.gencache" ; mkdir -p "$gencache" || die "Cannot create $gencache"
 
-oofnm="${1##*/}.html"  # bash-intrinsic version of basename  https://stackoverflow.com/a/965072
+oofnm="./${1##*/}.html"  # bash-intrinsic version of basename  https://stackoverflow.com/a/965072
 
-genohfnm="$gencache/$oofnm"
+genohfnm="$gencache/${oofnm##*/}"
 
 [[ -f "$genohfnm" ]] && die "$genohfnm exists: delete to rebuild"
 
 # in order for "$oofnm" to be nicely converted by calibre (e2pm), need to prefix this _rudimentary_ header:
-cat <<'HEREDOC' > "$oofnm"
+[[ ! -e $oofnm && ! -L $oofnm ]] || die "$oofnm already exists"
+(set -C; : > "$oofnm") || die "Cannot create $oofnm"
+trap 'if [[ -f $oofnm ]]; then unlink -- "$oofnm"; fi' EXIT
+cat <<'HEREDOC' > "$oofnm" || die "Cannot write $oofnm"
 <!DOCTYPE html>
 <html lang="en" xmlns="http://www.w3.org/1999/xhtml" xml:lang="en">
 <head>
@@ -51,13 +55,15 @@ for url in "$@"; do
    if [[ -f "$dlcachefnm" ]]; then
       echo "dlcache hit @ $dlcachefnm"
    else
-      ( cd "$dlcache" && curl -sSO "$url" ) || die "curl failed"
+      ( cd "$dlcache" && curl -fsSO -- "$url" ) || die "curl failed"
       [[ -f "$dlcachefnm" ]] || die "curl OK but no file $dlcachefnm"
       echo "curl OK $dlcachefnm"
    fi
 
-   tidy -q -numeric -asxhtml --show-warnings no "$dlcachefnm" | xml sel -t -c "$item_xpath_story" -c "$item_xpath_post_" >> "$oofnm"
+   # Tidy returns 1 for warnings.
+   { tidy -q -numeric -asxhtml --show-warnings no "$dlcachefnm" || [[ $? == 1 ]]; } |
+      xml sel -t -c "$item_xpath_story" -c "$item_xpath_post_" >> "$oofnm" || die "Cannot convert $url"
 
 done
 
-ep "$oofnm" && mv "$oofnm" "$genohfnm"
+ep -- "$oofnm" && mv -T -- "$oofnm" "$genohfnm"

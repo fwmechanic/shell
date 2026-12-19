@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 
 die() { printf %s "${@+$@$'\n'}" 1>&2 ; exit 1 ; }
-see() ( { set -x; } 2>/dev/null ; "$@" ) ;
 
 test -f "$1" || die "missing image filename"
 # test "$2" || die "missing prompt"
@@ -10,7 +9,8 @@ image_fnm="$1"
 prompt="${2:-is there a bird looking at the camera?}"
 resp_type="${3:-boolean}"
 detail="${4:-low}"
-JPG_B64="$(base64 -w 0 "${image_fnm}")"
+JPG_B64=$(base64 -w 0 < "$image_fnm") || die "Cannot encode $image_fnm"
+[[ -n $JPG_B64 ]] || die "Empty image: $image_fnm"
 
 # https://platform.openai.com/docs/guides/images?api-mode=responses&lang=curl&format=url
 
@@ -64,8 +64,8 @@ curl https://api.openai.com/v1/responses \
   }'
 
 
-exit
-
+status=$?
+: <<'SAMPLE'
 sample output:
 
 kg@pop-os:~/Downloads/parrot-images$ ./ask-image resize_262144_gray_African+Grey+Parrot+2+eyes.jpg
@@ -140,3 +140,5 @@ kg@pop-os:~/Downloads/parrot-images$ ./ask-image resize_262144_gray_African+Grey
   "user": null,
   "metadata": {}
 }
+SAMPLE
+exit "$status"

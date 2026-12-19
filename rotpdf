@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 
 die() { printf %s "${@+$@$'\n'}" 1>&2 ; exit 1 ; }
-see() ( { set -x; } 2>/dev/null ; "$@" ) ;
 
 qpdf="qpdf-latest-x86_64.AppImage"  # AppImage version "installed" to get latest release from https://github.com/qpdf/qpdf/releases/
 qpdf="qpdf"
@@ -10,25 +9,18 @@ command -v "$qpdf" > /dev/null || die "qpdf needs to be installed"
 
 do1file() (
    fnm="$1"
-   if [[ ! -f "$fnm" ]]; then
-      echo "$fnm does not name a file"
-      return
-   fi
-   # break down $fnm:
-   fpath=""
-   if [[ $fnm == */* ]]; then
-      fpath="${fnm%/*}/"
-      cd "$fpath" || die "cd to $fpath failed"
-   fi                                   # ; echo "fpath=$fpath'"
-   # note that because we cd above, remaining filenames used are sanspath
-   sanspath="${fnm##*/}"                # ; echo "sanspath=$sanspath'"    # https://stackoverflow.com/a/965069
-   ext="${sanspath##*.}"                # ; echo "ext=$ext'"
-   sansext="${sanspath%.*}"             # ; echo "sansext=$sansext'"
-   # logical parameters:
-   bakfnm="${sansext}_orig.$ext"          ; echo "bakfnm  $bakfnm"
-   destfnm="$sanspath"                    ; echo "destfnm $destfnm'"
-   mv -n "$destfnm" "$bakfnm" || die "backup-create move failed"
-   dorot "$bakfnm" "$destfnm"
+   [[ -f $fnm ]] || die "$fnm does not name a file"
+   [[ $fnm == [-@]* || $fnm != */* ]] && fnm="./$fnm"
+   filename=${fnm##*/}
+   backup="${fnm%/*}/${filename%.*}_orig.${filename##*.}"
+   [[ ! -e $backup && ! -L $backup ]] || die "Backup already exists: $backup"
+   temp=$(mktemp -- "${fnm%/*}/.rotpdf.XXXXXXXX.pdf") || die "Cannot stage rotation"
+   trap 'if [[ -f $temp ]]; then unlink -- "$temp"; fi' EXIT
+   dorot "$fnm" "$temp" || die "Rotation failed for $fnm"
+   mv -nT -- "$fnm" "$backup" || die "Backup move failed"
+   [[ ! -e $fnm && ! -L $fnm ]] || die "Backup move skipped"
+   mv -nT -- "$temp" "$fnm" || die "Cannot save $fnm, original in $backup"
+   [[ ! -e $temp ]] || die "Cannot save $fnm, original in $backup"
    )
 
 # EX: rotate *select* pages in pdf
@@ -52,6 +44,8 @@ esac
 [[ "$rotdeg" ]] || help
 [[ "$1" ]] || die "missing name of file(s) to rotate"
 
+status=0
 for fnm in "$@"; do
-   do1file "$fnm"
+   do1file "$fnm" || status=1
 done
+exit "$status"
