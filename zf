@@ -1,58 +1,48 @@
 #!/usr/bin/env bash
 
 die() { printf %s "${@+$@$'\n'}" 1>&2 ; exit 1 ; }
-see() ( { set -x; } 2>/dev/null ; "$@" ) ;
-dieifnotinpath() { command -v "$1" >/dev/null || die "$1 not in PATH"; }
+for tool in 7z perl z1d; do
+   command -v "$tool" >/dev/null || die "$tool not in PATH"
+done
 
-command -v "7z" >/dev/null || die "7z not in PATH; run 'apt install p7zip-full'";
+# Keep both destinations relative to the invocation directory, even for nested inputs.
+zf_saved="$PWD/_consumed"
+zfdout="$PWD/_output"
+mkdir -p -- "$zf_saved" "$zfdout" || die "cannot create output directories"
 
-mkdir_or_die() {  # if already exists, do nothing (existing contents not disturbed)
-   [[ -d "$1" ]] || mkdir "$1" || die "could not mkdir $1"
-   [[ -d "$1" ]] ||               die "mkdir $1 failed"
-   }
-zf_saved="./_consumed" ; mkdir_or_die "$zf_saved"     # when making a bulk run, it's handy to be able to verify outcome by comparing the # of
-zfdout="./_output"  ; mkdir_or_die "$zfdout"    # in vs out files (empty before starting! TODO: add a common date-code prefix to $zf_saved & $zfdout)
+require_unused() {
+   [[ ! -e "$1" && ! -L "$1" ]] || die "zf: target already exists: '$1'"
+}
 
-do1file() (
-   fnm="$1"  # ; echo "fnm=$1'"
-   [[ -f "$fnm" ]] || die "$fnm is not a file"
+move_new() {
+   # -T prevents moving into an existing directory. Some versions of mv -n
+   # report success when they skip a move, so check the source too.
+   mv -nT -- "$1" "$2" && [[ ! -e "$1" && ! -L "$1" ]]
+}
 
-   # break down $fnm:
-   fpath=""
-   if [[ $fnm == */* ]]; then
-      fpath="${fnm%/*}/"
-      cd "$fpath" || die "cd to $fpath failed"
-   fi                                   # ; echo "fpath=$fpath'"
+file_id() {
+   stat -c '%d:%i:%s:%y' -- "$1"
+}
 
-   sanspath="${1##*/}"         ; echo "sanspath=$sanspath'"    # https://stackoverflow.com/a/965069
-   ext="${sanspath##*.}"       ; echo "ext=$ext'"
-   sansext="${sanspath%.*}"    ; echo "sansext=$sansext'"
+consume_media() {
+   # Claim the file on its own filesystem before checking its identity. A new
+   # arrival at the original path must never be the target of the unlink.
+   local hold
+   hold=$(mktemp -d -- "${1%/*}/.zf.XXXXXXXX") || die "cannot create holding directory"
+   if ! mv -T -- "$1" "$hold/input"; then
+      rmdir -- "$hold"
+      die "cannot move packaged input '$1'"
+   fi
+   if [[ $(file_id "$hold/input") != "$2" ]]; then
+      move_new "$hold/input" "$1" || die "input changed, recover it from '$hold/input'"
+      rmdir -- "$hold"
+      die "input changed: '$1'"
+   fi
+   unlink -- "$hold/input" || die "cannot remove packaged input '$hold/input'"
+   rmdir -- "$hold" || die "cannot clean up '$hold'"
+}
 
-   zf1if="$1"         # zf-do1file input file
-   z1dind="$sansext"  # z1d input: a directory
-   z1d_of="$z1dind.zip" z1d_od="z1d_$z1dind"  # on success, z1d creates $z1d_of && renames $z1dind to $z1d_od
-   [[ -d "$z1dind" ]] && die "zf-do1file: z1d input-dir already exists"
-
-   case "$ext" in
-      mp3|mp4|m4a|m4b|mpga|ogg)  # degenerate/simple case: create zipfile consisting of dir containing input file
-         see mkdir "$z1dind" || die "mkdir failed? '$z1dind'"
-         if [[ $sanspath =~ ^[0-9]{8}_[0-9]{6} ]]; then
-            echo "recorder-name preserved"
-            mv "$sanspath" "$z1dind/$sanspath"  || die "zf-do1file: mv failed?"
-            ( cd "$z1dind" && whispercpp_transcribe "$sanspath" )
-         elif [[ ${#sanspath} -lt 70 ]]; then
-            echo "short name preserved"
-            # special case: preserve names of recorder-output files, or short filenames
-            mv "$sanspath" "$z1dind/$sanspath"  || die "zf-do1file: mv failed?"
-         else # avoid the risk of combining looooong filenames with equally looooong directory names
-            echo "long name replaced with 'abook'"
-            mv "$sanspath" "$z1dind/abook.$ext" || die "zf-do1file: mv+rename failed?"
-            fi
-         z1d "$z1dind/" && [[ -f "$z1d_of" ]] && [[ -d "$z1d_od" ]] && echo "zf-do1file: z1d successful" &&
-         rm -rf "$z1d_od" && mv "$z1d_of" "$zfdout/"                && echo "zf-do1file: z1d cleanup ok"
-         return ;;
-   esac
-
+extract_archive() (
    # purpose: turn an input archive file (zip, rar) into a FLAT zip having
    #      within it a single directory bearing the basename of the source file
    #      (using z1d).
@@ -88,17 +78,95 @@ do1file() (
    #      archive formats supporting higher degrees of compression is completely
    #      beside the point.
    #
-   7z e -o"$z1dind" "$zf1if" || die "zf-do1file: 7z extraction failed"  # unzip $zf1if into a dir of its own name (sans extension)
-   mv "$zf1if" "$zf_saved/"  # save $zf1if; do it now (and undo on error) because if $zf1if is a zip file, $zf1if and $z1d_of will collide
-   restore_zf1if() { mv "$zf_saved/$zf1if" "./$zf1if" ; }
-   z1d_cleanup() { [[ -d "$z1d_od" ]] && rm -rf "$z1d_od" ; } # true iff dir existed and rm'd
-   z1d "$z1dind"      || { restore_zf1if ; z1d_cleanup ; die "zf-do1file: z1d failed" ; }
-   [[ -f "$z1d_of" ]] || { restore_zf1if ; z1d_cleanup ; die "zf-do1file: expected z1d output file not found: $z1d_of" ; }
-   mv "$z1d_of" "$zfdout/"
-   z1d_cleanup || die "zf-do1file: expected z1d-renamed dir not found: $z1d_od"
-   echo "------------------------------- zf successful -------------------------------"
-   )
+   cd -- "$1" && 7z e -spd -- "$2"
+)
 
+do1file() (
+   input="$1"
+   if [[ $input != /* && ! ( $OSTYPE == msys* && $input == [a-zA-Z]:/* ) ]]; then
+      input="$PWD/$input"
+   fi
+   [[ -f "$input" ]] || die "$1 is not a file"
+   original=$(file_id "$input") || die "cannot stat '$input'"
+
+   sanspath="${input##*/}"
+   if [[ "$sanspath" == ?*.* ]]; then
+      ext="${sanspath##*.}"
+      sansext="${sanspath%.*}"
+      dotext=".$ext"
+   else
+      ext=""
+      sansext="$sanspath"
+      dotext=""
+   fi
+
+   new_sansext=$(perl -e '
+      $_ = $ARGV[0];
+      s/\s*:+\s*/-/g;
+      s/\b([A-Z])\.(?=\s|$|[-,;:)\]]|[A-Z]\.)/$1/g;
+      print;
+   ' -- "$sansext") || die "zf-do1file: rename pass failed"
+   [[ -n "$new_sansext" ]] || die "zf-do1file: renamed basename is empty for '$sanspath'"
+   name="${new_sansext}${dotext}"
+   if [[ "$name" != "$sanspath" ]]; then
+      require_unused "${input%/*}/$name"
+      echo "packaging '$sanspath' as '$name'"
+   fi
+
+   output="$zfdout/$new_sansext.zip"
+   require_unused "$output"
+   case "$ext" in
+      mp3|mp4|m4a|m4b|mpga|ogg) saved="" ;;
+      *)
+         [[ ! -L "$input" ]] || die "cannot save an archive symlink in _consumed: '$input'"
+         saved="$zf_saved/$name"
+         require_unused "$saved" ;;
+   esac
+
+   # Only z1d's private working directory is disposable. Leave the input in
+   # place until the ZIP is complete, even when the input is itself a ZIP.
+   work=$(mktemp -d -- "$zfdout/.zf.XXXXXXXX") || die "cannot create work directory"
+   trap 'find "$work" -depth -delete || exit 1' EXIT
+   dir="$work/$new_sansext"
+   mkdir -- "$dir" || die "cannot create '$dir'"
+
+   if [[ -z "$saved" ]]; then
+      track="$name"
+      if [[ ! $name =~ ^[0-9]{8}_[0-9]{6} && ${#name} -ge 70 ]]; then
+         track="abook.$ext"
+      fi
+      # Avoid copying large media when the filesystem supports hard links.
+      ln -L -- "$input" "$dir/$track" 2>/dev/null ||
+         cp -p -- "$input" "$dir/$track" || die "cannot stage '$input'"
+      if [[ $name =~ ^[0-9]{8}_[0-9]{6} ]]; then
+         ( cd -- "$dir" && whispercpp_transcribe "$track" )
+      fi
+   else
+      extract_archive "$dir" "$input" || die "zf: 7z extraction failed"
+   fi
+
+   ( cd -- "$work" && z1d "$new_sansext" ) || die "zf: z1d failed"
+   [[ -f "$dir.zip" && -d "$work/z1d_$new_sansext" ]] || die "zf: missing z1d output"
+
+   # A download or editor could have replaced the input during packaging.
+   [[ $(file_id "$input") == "$original" ]] || die "input changed: '$input'"
+   if [[ -n "$saved" ]]; then
+      move_new "$input" "$saved" || die "cannot save '$input' as '$saved'"
+   fi
+   if ! move_new "$dir.zip" "$output"; then
+      if [[ -n "$saved" ]]; then
+         move_new "$saved" "$input" || die "cannot restore '$input', original saved at '$saved'"
+      fi
+      die "cannot publish '$output'"
+   fi
+   if [[ -z "$saved" ]]; then
+      consume_media "$input" "$original"
+   fi
+   echo "zf successful: $output"
+)
+
+status=0
 for fnm in "$@"; do
-   do1file "$fnm"
+   do1file "$fnm" || status=1
 done
+exit "$status"

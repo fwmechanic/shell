@@ -26,14 +26,16 @@ do1file() (
       echo "$1 is a z1d_* dir, skipping"
       return
    fi
-   (cd "$1" && find . -type d -empty -delete)   # delete any empty dirs
+   # A trailing slash also keeps cd from treating a directory named "-" as OLDPWD.
+   unset CDPATH
+   (cd -- "$1/" && find . -type d -empty -delete) || die "empty directory cleanup failed"
    echo "base=$1'"
    notrs="${1%/}"
    echo "notrs=$notrs'"
    vfnm="SHA1SUMS"
    if [[ ! -f "$1/$vfnm" ]]; then
-      echo "generating $vfnm" ; ( cd "$1" && sha1sum -- * > "$vfnm" )         || die "$vfnm generation FAILED"
-    # echo "verifying $vfnm"  ; ( cd "$1" && sha1sum -c  "$vfnm" >/dev/null ) || die "$vfnm self-verification FAILED"
+      # A bare "-" reads stdin even after "--".
+      echo "generating $vfnm" ; ( cd -- "$1/" && sha1sum -- ./* > "$vfnm" ) || die "$vfnm generation FAILED"
    fi
 
    { set -x 2> /dev/null ; }
@@ -46,8 +48,8 @@ do1file() (
    # zip -v -0 -r "${notrs}.zip" "$notrs" || die "zip failed"   # https://stackoverflow.com/questions/1848415/remove-slash-from-the-end-of-a-variable
 
    # 7z (18.05) can create zip files, and is MAINTAINED(!)
-   7z a -tzip -mx0 "${notrs}.zip" "$notrs" || die "7z failed"
-   mv "$1" z1d_"$1"
+   7z a -tzip -mx0 -spd -- "${notrs}.zip" "$notrs" || die "7z failed"
+   mv -- "$notrs" "z1d_$notrs"
    )
 
 [[ "$1" ]] || die "missing dirname param(s)"
