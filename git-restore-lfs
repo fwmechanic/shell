@@ -23,74 +23,61 @@ use warnings;
 
 print "Analyzing LFS file status...\n";
 
-# Get LFS status text output - it has all we need
-my $lfs_status = `git lfs status`;
+# Keep non-ASCII names literal. LFS still quotes control characters and
+# backslashes, and can report a different file's hash for those names.
+my $lfs_status = `git -c core.quotepath=false lfs status`;
+die "git lfs status failed ($?)\n" if $?;
 my %files_to_process;
+my $failed = 0;
 
-# Parse the sections separately for better accuracy
-my ($staged_section) = ($lfs_status =~ /Objects to be committed:(.*?)(?:Objects not staged for commit:|$)/s);
-my ($unstaged_section) = ($lfs_status =~ /Objects not staged for commit:(.*?)$/s);
-
-# Process staged files
-while ($staged_section && $staged_section =~ /^\s+(.+?) \(LFS: ([a-f0-9]+) -> (?:Git|File): ([a-f0-9]+)\)/gm) {
-    my ($file, $lfs_hash, $git_hash) = ($1, $2, $3);
-
-    # If the hashes match, this file hasn't actually changed
-    if ($lfs_hash eq $git_hash) {
-        $files_to_process{$file} = {
-            lfs_hash => $lfs_hash,
-            git_hash => $git_hash,
-            staged => 1
-        };
-    }
-}
-
-# Process unstaged files
-while ($unstaged_section && $unstaged_section =~ /^\s+(.+?) \((?:Git|LFS): ([a-f0-9]+) -> (?:Git|File): ([a-f0-9]+)\)/gm) {
-    my ($file, $hash1, $hash2) = ($1, $2, $3);
-
-    # Skip if already processed as staged
-    next if exists $files_to_process{$file};
-
-    # If the hashes match, this file hasn't actually changed
-    if ($hash1 eq $hash2) {
-        $files_to_process{$file} = {
-            lfs_hash => $hash1,
-            git_hash => $hash2,
-            staged => 0
-        };
+# LFS indents each path with one tab. Preserve any whitespace in the name.
+# A matching staged entry says nothing about edits made after staging.
+my $section;
+for my $line (split /\r?\n/, $lfs_status) {
+    if ($line eq "Objects to be committed:") {
+        $section = 'staged';
+    } elsif ($line eq "Objects not staged for commit:") {
+        $section = 'worktree';
+    } elsif ($section && $line =~ /^\t(.+) \((LFS|Git): ([a-f0-9]+) -> (?:Git|File): ([a-f0-9]+)\)$/) {
+        my ($file, $from, $before, $after) = ($1, $2, $3, $4);
+        next if $section eq 'staged' && $from ne 'LFS';
+        next unless $before eq $after;
+        # LFS may prepend ../ outside the quotes when run from a subdirectory.
+        if ($file =~ /"/) {
+            warn "Skipping ambiguous quoted path from git lfs status: $file\n";
+            $failed = 1;
+            next;
+        }
+        $files_to_process{$file}{$section} = $before;
     }
 }
 
 my $unstaged = 0;
 my $restored = 0;
-
-foreach my $file (sort keys %files_to_process) {
+for my $file (sort keys %files_to_process) {
     my $info = $files_to_process{$file};
-
     print "\nProcessing: $file\n";
-    print "  -> Hash verification: Same content (LFS: $info->{lfs_hash}, Git: $info->{git_hash})\n";
-    print "  -> Status: " . ($info->{staged} ? "Staged" : "Not staged") . "\n";
 
-    if ($info->{staged}) {
-        print "  -> Action: Unstaging file\n";
-        system('git', 'restore', '--staged', $file);
-        if ($? == 0) {
-            print "    ? Successfully unstaged\n";
-            $unstaged++;
-        } else {
-            print "    ? Failed to unstage (error code: $?)\n";
+    # -- stops option parsing. Git also needs literal pathspecs for names
+    # containing wildcards or beginning with a colon.
+    if (exists $info->{staged}) {
+        print "  Unstaging matching content ($info->{staged})\n";
+        if (system('git', '--literal-pathspecs', 'restore', '--staged', '--', $file) != 0) {
+            warn "Failed to unstage $file ($?)\n";
+            $failed = 1;
+            next;
         }
+        $unstaged++;
     }
 
-    # Whether it was staged or not, restore it since the hashes match
-    print "  -> Action: Restoring file content\n";
-    system('git', 'restore', $file);
-    if ($? == 0) {
-        print "    ? Successfully restored\n";
+    if (exists $info->{worktree}) {
+        print "  Restoring matching content ($info->{worktree})\n";
+        if (system('git', '--literal-pathspecs', 'restore', '--', $file) != 0) {
+            warn "Failed to restore $file ($?)\n";
+            $failed = 1;
+            next;
+        }
         $restored++;
-    } else {
-        print "    ? Failed to restore (error code: $?)\n";
     }
 }
 
@@ -101,4 +88,5 @@ print "Files restored: $restored\n";
 
 # Show actual git status instead of assuming everything's clean
 print "\nCurrent repository status:\n";
-system('git', 'status', '--short', '--branch');
+system('git', 'status', '--short', '--branch') == 0 or $failed = 1;
+exit $failed;

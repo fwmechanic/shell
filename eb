@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 
 die() { printf %s "${@+$@$'\n'}" 1>&2 ; exit 1 ; }
-see() ( { set -x; } 2>/dev/null ; "$@" )
 dieifnotinpath() { command -v "$1" >/dev/null || die "$1 not in PATH"; }
 
 dieifnotinpath 7z
@@ -9,7 +8,7 @@ dieifnotinpath 7z
 optq=0
 
 mkdir_or_die() {  # if already exists, do nothing (existing contents not disturbed)
-   [[ -d "$1" ]] || mkdir "$1" || die "could not mkdir $1"
+   [[ -d "$1" ]] || mkdir -- "$1" || die "could not mkdir $1"
    [[ -d "$1" ]] ||               die "mkdir $1 failed"
    }
 zfdin="./_consumed" ; mkdir_or_die "$zfdin"   # when making a bulk run, it's handy to be able to verify outcome by comparing the # of
@@ -17,8 +16,7 @@ zfdin="./_consumed" ; mkdir_or_die "$zfdin"   # when making a bulk run, it's han
 excl_nonebook_files() (
    echo "eb before" ; find . -type f -print | sed 's/^/   /'
    xdnm="interesting_files"
-   mkdir_or_die "$xdnm"
-   rm -rf "$xdnm:?"/*   # in case dir already existed, nuke its content
+   mkdir -- "$xdnm" || die "cannot create $xdnm"
    # rmv typical "advertising" files embedded in www downloads; extensions that never contain content we want to keep
    find . -type f \( \
     -iname "SHA1SUMS" -or \
@@ -36,14 +34,14 @@ excl_nonebook_files() (
     -iname "*.rtf" -or \
     -iname "*.txt" -or \
     -iname "*.url" -or \
-    -iname "*.DS_Store" \) -delete
+    -iname "*.DS_Store" \) -delete || die "ebook filtering failed"
    find . -type f ! \( \
     -iname "*.epub" -or \
     -iname "*.azw" -or \
     -iname "*.azw[34]" -or \
     -iname "*.mobi" -or \
     -iname "*.pdf" -or \
-    -iname "*.zip" \) -exec mv {} "$xdnm/" \;  # *.zip: "accompanying code" files
+    -iname "*.zip" \) -exec mv -t "$xdnm" -- {} + || die "cannot move unknown files"
    rmdir "$xdnm" || die "$xdnm is not empty!"  # if nothing left, rmdir will succeed
    )
 
@@ -53,22 +51,44 @@ do1file() (
    sanspath="${1##*/}"       # ; echo "sanspath=$sanspath'"    # https://stackoverflow.com/a/965069
    sansext="${sanspath%.*}"  # ; echo "sansext=$sansext'"
    [[ "${sanspath,,}" == *[_.]code.zip ]] && die "skipping code-zip file $sanspath"
-   [[ -d "$sansext" ]] && die "dir $sansext already exists"
+   # Only clean a directory this invocation created. Keep the ./ prefix even
+   # for a stem of "-" (OLDPWD) or "-P" (a cd option), and enter it just once.
+   work="./$sansext"
+   mkdir -m 700 -- "$work" || die "cannot create extraction directory '$work'"
+   archive="$1"
+   if [[ $archive != /* && ! ( $OSTYPE == msys* && $archive == [a-zA-Z]:/* ) ]]; then
+      archive="$PWD/$archive"
+   fi
+   (
+      cd -- "$work" || die "cannot enter '$work'"
+      7z e -spd -- "$archive" || die "7z extraction failed"
+      find . -mindepth 1 -type d -empty -delete || die "empty directory cleanup failed"
+      excl_nonebook_files || die "excl_nonebook_files failed"
+      junk=_calibre_junk  # spelling-ok
+      [[ ! -e "$junk" && ! -L "$junk" ]] || die "unexpected $junk in archive"
+      if mv_calibre_junk; then  # spelling-ok
+         rm -rf -- _calibre_junk || die "cannot remove $junk"  # spelling-ok
+      elif [[ -e "$junk" || -L "$junk" ]]; then
+         die "failed during ebook cleanup"
+      else
+         echo "warning: keeping all ebook formats because filtering failed" >&2
+      fi
 
-   7z e -o"$sansext" "$1" || die "7z extraction failed"  # on Debian/Ubuntu, 7z can fail to extract .rar files if 7zip-rar helper package is not installed
-   (cd "$sansext" && find . -type d -empty -delete)   # `7z e ...` can create empty dirs in output dir: delete them
-   # above is common to various scripts: unzips $1 into a dir of its own name (minus extension) ($sansext)
-
-   # purpose: given a typical ebook archive file (zip, rar) extracted into $sansext, delete non-ebook files and rename ebook files $sansext.ext
-   ( cd "$sansext" && excl_nonebook_files ) || die "excl_nonebook_files failed"
-   ( cd "$sansext" && mv_calibre_junk ; rm -rf _calibre_junk )
-   # some downloaded archives' files have timestamps newer than the archive or "now": touch them
-   ( cd "$sansext" && find . -type f \( -newer "../$1" -o -newermt "now" \) -printf 'from the future: %p\n' )
-   ( cd "$sansext" && find . -type f \( -newer "../$1" -o -newermt "now" \) -exec touch {} + )
-   # move the files that're left back to cwd
-   ( cd "$sansext" && find . -type f | while read -r file; do mv "$file" "../$sansext.${file##*.}" ; done )  # https://stackoverflow.com/a/8489394
-   mv "$1" "$zfdin/" || die "mv $1 $zfdin/ FAILED" # move input file (which might be a zip file) into "done" dir
-   rmdir "$sansext" || die "mv did not empty $sansext/"
+      # Cap timestamps newer than the archive or the current time.
+      find . -type f \( -newer "$archive" -o -newermt "now" \) \
+         -printf 'from the future: %p\n' -exec touch -- {} + || die "touch failed"
+      # 7z e flattens the archive into the current directory.
+      shopt -s nullglob dotglob
+      for file in ./*; do
+         [[ -f "$file" && ! -L "$file" ]] || die "unexpected archive entry '$file'"
+         dest="../$sansext.${file##*.}"
+         mv -nT -- "$file" "$dest" || die "cannot move '$file' to '$dest'"
+         [[ ! -e "$file" ]] || die "destination already exists: '$dest'"
+      done
+   ) || die "eb failed for '$1', see '$work'"
+   rmdir -- "$work" || die "extraction directory not empty: '$work'"
+   mv -nT -- "$1" "$zfdin/$sanspath" || die "cannot save '$1' in $zfdin"
+   [[ ! -e "$1" && ! -L "$1" ]] || die "cannot save '$1' in $zfdin"
    echo "------------------------------- eb successful -------------------------------"
    )
 
@@ -82,6 +102,8 @@ while getopts "hq" opt; do
 done
 shift "$((OPTIND-1))"  # shift so that $@, $1, etc. refer to the non-option arguments
 
+status=0
 for fnm in "$@"; do
-   do1file "$fnm"
+   do1file "$fnm" || status=1
 done
+exit "$status"

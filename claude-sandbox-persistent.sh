@@ -9,7 +9,12 @@ die()  { printf %s "${@+$@$'\n'}" 1>&2 ; exit 1 ; }
 see()  ( { set -x; } 2>/dev/null ; "$@" )
 have() { command -v "$1" &>/dev/null; }
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Read the NUL-terminated path so even a trailing newline cannot change it.
+resolve_path() {
+    IFS= read -r -d '' "$1" < <(realpath -ze -- "$2") || die "Cannot resolve path: $2"
+}
+resolve_path SCRIPT_DIR "${BASH_SOURCE[0]}"
+SCRIPT_DIR=${SCRIPT_DIR%/*}
 IMAGE_NAME="claude-sandbox"
 IMAGE_TAG="latest"
 
@@ -42,37 +47,35 @@ have podman || die "missing needed prog: podman"
 # Check arguments
 [[ $# -ge 3 ]] || usage
 
-PLAN_FILE="$1"
-LEGACY_DIR="$2"
-NEW_REPO_DIR="$3"
+resolve_path PLAN_FILE "$1"
+resolve_path LEGACY_DIR "$2"
+[[ -n "$3" ]] || usage
 
 # Validate inputs
 [[ -f "$PLAN_FILE" ]]    || die "Plan file not found: $PLAN_FILE"
 [[ -d "$LEGACY_DIR" ]]   || die "Legacy project directory not found: $LEGACY_DIR"
 
 # Initialize new repo dir if absent or empty
-if [[ ! -d "$NEW_REPO_DIR" ]]; then
-    echo "Creating new repo directory: $NEW_REPO_DIR"
-    mkdir -p "$NEW_REPO_DIR" || die "Failed to create $NEW_REPO_DIR"
+if [[ ! -d "$3" ]]; then
+    echo "Creating new repo directory: $3"
+    mkdir -p -- "$3" || die "Failed to create $3"
 fi
+resolve_path NEW_REPO_DIR "$3"
 
-if [[ -z "$(ls -A "$NEW_REPO_DIR" 2>/dev/null)" ]]; then
+entry=$(find "$NEW_REPO_DIR" -mindepth 1 -maxdepth 1 -printf x -quit) ||
+    die "Cannot list $NEW_REPO_DIR"
+if [[ -z "$entry" ]]; then
     echo "Initializing empty repo directory..."
     git -C "$NEW_REPO_DIR" init || die "Failed to git init in $NEW_REPO_DIR"
 fi
 
-# Resolve to absolute paths
-PLAN_FILE="$(cd "$(dirname "$PLAN_FILE")" && pwd)/$(basename "$PLAN_FILE")"
-LEGACY_DIR="$(cd "$LEGACY_DIR" && pwd)"
-NEW_REPO_DIR="$(cd "$NEW_REPO_DIR" && pwd)"
-
 # Track legacy repo HEAD for detecting changes between runs
-DIFFS_DIR="$(dirname "$NEW_REPO_DIR")/.current-impl-diffs-$(basename "$NEW_REPO_DIR")"
-[[ -d "$DIFFS_DIR" ]] || mkdir -p "$DIFFS_DIR"
+DIFFS_DIR="${NEW_REPO_DIR%/*}/.current-impl-diffs-${NEW_REPO_DIR##*/}"
+mkdir -p -- "$DIFFS_DIR" || die "Cannot create $DIFFS_DIR"
 
 # State file for tracking phase progress
-STATE_FILE="$(dirname "$NEW_REPO_DIR")/.claude-state-$(basename "$NEW_REPO_DIR").json"
-[[ -f "$STATE_FILE" ]] || echo '{"phase":1}' > "$STATE_FILE"
+STATE_FILE="${NEW_REPO_DIR%/*}/.claude-state-${NEW_REPO_DIR##*/}.json"
+[[ -f "$STATE_FILE" ]] || echo '{"phase":1}' > "$STATE_FILE" || die "Cannot create $STATE_FILE"
 
 LEGACY_HEAD_FILE="$DIFFS_DIR/legacy-head"
 LEGACY_CURRENT_HEAD=$(git -C "$LEGACY_DIR" rev-parse HEAD 2>/dev/null || echo "")
@@ -117,7 +120,7 @@ EOF
 build_image() {
     echo "Building/verifying container image..."
 
-    podman build -t "${IMAGE_NAME}:${IMAGE_TAG}" -f - "$SCRIPT_DIR" <<'DOCKERFILE'
+    podman build -t "${IMAGE_NAME}:${IMAGE_TAG}" -f - "$SCRIPT_DIR" <<'DOCKERFILE' || die "Failed to build container image"
 FROM node:20-slim
 
 # Install system dependencies Claude Code commonly needs
@@ -179,7 +182,6 @@ RUN mkdir -p /workspace/.claude && echo '{"hooks":{"SessionStart":[{"matcher":""
 CMD ["claude", "--dangerously-skip-permissions"]
 DOCKERFILE
 
-    [[ $? -eq 0 ]] || die "Failed to build container image"
     echo "Image ready: ${IMAGE_NAME}:${IMAGE_TAG}"
 }
 
@@ -187,8 +189,20 @@ build_image
 
 CONTAINER_HOME="/home/claude"
 
-# Check if container exists
+# A persistent container keeps its original mounts, even across restarts.
+check_mount() {
+    local actual
+    actual=$(podman container inspect --format "{{range .Mounts}}{{if eq .Destination \"$1\"}}{{.Source}}/{{end}}{{end}}" "$CONTAINER_NAME") ||
+        die "Cannot inspect mounts for $CONTAINER_NAME"
+    [[ "$actual" == "$2/" ]] || die "Existing container $CONTAINER_NAME has a different mount for $1"
+}
+
 if podman container exists "$CONTAINER_NAME" 2>/dev/null; then
+    check_mount /workspace/CLAUDE.md "$PLAN_FILE"
+    check_mount /workspace/current-implementation "$LEGACY_DIR"
+    check_mount /workspace/new-implementation-repo "$NEW_REPO_DIR"
+    check_mount /workspace/.current-impl-diffs "$DIFFS_DIR"
+    check_mount /workspace/claude-phase.json "$STATE_FILE"
     echo "Using existing container: $CONTAINER_NAME"
 
     # Check if it's running
