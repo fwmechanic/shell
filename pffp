@@ -1,24 +1,23 @@
 #!/usr/bin/env perl
 #
 # A toolbox for working with ffmpeg to losslessly ('-c copy') cut video files.
-# In this case ffmpeg interacts subtly with start times and file keyframes, so
-# the best approach is to set -ss param value to exact time of nearest key frame.
-# ffprobe must be used to find the timestamps of keyframes, and here we are able
-# to find the closest keyframe according to whatever criteria we set.
+# rp cuts at the nearest video keyframe and verifies the copied packet
+# before replacing the output. All cuts use stream copy.
 #
 # basis: https://stackoverflow.com/a/17688356
 
 use strict;
 use warnings;
+use File::Basename qw(dirname);
+use File::Spec;
+use File::Temp;
 use Getopt::Long;
-
-sub max ($$) { $_[$_[0] < $_[1]] }  # https://www.perlmonks.org/?node_id=406885
-sub min ($$) { $_[$_[0] > $_[1]] }
+use JSON::PP qw(decode_json);
 
 my ($ifnm,$ofnm,$tm,$verb,$tms,$fext);
 
 sub extof { my($fnm)=@_;
-   my($ext) = $fnm =~ m|(\.[^.]+)$|;
+   my($ext) = $fnm =~ m|(\.[^./]+)$|;
    return $ext;
    }
 
@@ -74,11 +73,6 @@ sub copy { my ($ifnm, $ofnm) = @_;
    system_silent( @cli );
    }
 
-sub rmvpfx { my ($ifnm, $ofnm, $tms) = @_;  # "${FFMPEG:-"ffmpeg"}" -hide_banner -y -ss "$2" -i "$1" -c copy "out.$ext"
-   my @cli = ( 'ffmpeg', '-hide_banner', '-y', '-ss', $tms, '-i', "'$ifnm'",              '-c', 'copy', $ofnm );
-   system_silent( @cli );
-   }
-
 sub rmvsfx { my ($ifnm, $ofnm, $tms) = @_;  # ffmpeg -hide_banner -y -i "$1" -c copy -to "$2" "out.$ext"
    my @cli = ( 'ffmpeg', '-hide_banner', '-y', '-i', "'$ifnm'", '-to', $tms, '-c', 'copy', $ofnm );
    system_silent( @cli );
@@ -107,46 +101,134 @@ sub ffp_vidfprint { my ($fnm) = @_;
       }
    }
 
-sub vid_keyframe_before_rd_intvl { my ($fnm,$t0,$tms,$t1) = @_;  # https://stackoverflow.com/a/14011638
-   print "vid_keyframe_before_rd_intvl+ $fnm,$t0,$tms,$t1\n";     # https://ffmpeg.org/ffprobe.html read_intervals
-   # 20240717 pkt_pts_time (deprecated 21.12) replaced by pts_time.  https://lists.ffmpeg.org/pipermail/ffmpeg-trac/2021-December/060570.html
-   my $cmd = 'ffprobe -v error -hide_banner -read_intervals '."$t0\%$t1".' -select_streams v:0 -skip_frame nokey -show_entries frame=pts_time,pkt_pts_time,key_frame -print_format compact "'.$fnm.'" 2>&1';
-   print "vid_keyframe_before_rd_intvl: cmd=\n",$cmd,"\n" if $verb;
-   my @keyframes = qx( $cmd );
-   die "command failed\n" unless chkExtProc() == 0;
-   my $best;
+sub probe {
+   my ($file, @options) = @_;
+   my @cmd = ('ffprobe', '-v', 'error', '-of', 'json', @options, $file);
+   print "@cmd\n" if $verb;
+   open my $pipe, '-|', @cmd or die "Cannot run ffprobe: $!\n";
+   local $/;
+   my $json = <$pipe>;
+   close $pipe or die "ffprobe failed on $file\n";
+   return decode_json($json);
+}
 
-   for( @keyframes ) { #   # frame|key_frame=1|pts_time=593.926667  # key_frame is redundant since always 1 due to `-skip_frame nokey`
-      if( my($ptstime) = /\|(?:pkt_)?pts_time=(\d+\.\d+)/ ) {
-         print;
-       # printf "%12.6f\n", $ptstime;
-         if( $ptstime > $tms ) {  # choose between last kf before $tms (current $best) and first kf after $tms
-            $best = $best && $tms - $best < $ptstime - $tms ? $best : $ptstime;
-            last;
-            }
-         $best = $ptstime;
+sub video_packets {
+   my ($file, $interval) = @_;
+   my $info = probe($file, '-select_streams', 'V:0', '-read_intervals', $interval,
+      '-show_packets', '-show_entries', 'packet=pts_time,flags,data_hash',
+      '-show_data_hash', 'sha256');
+   return @{$info->{packets} // []};
+}
+
+sub key_packet {
+   my ($packet) = @_;
+   my $flags = $packet->{flags} // '';
+   return $flags =~ /K/ && $flags !~ /[DC]/;  # skip discarded or corrupt packets
+}
+
+sub seconds_text {
+   my ($seconds) = @_;
+   my $text = sprintf('%.6f', $seconds);
+   $text =~ s/(\.\d{3}\d*?)0+$/$1/;  # keep milliseconds and any finer precision
+   return $text;
+}
+
+sub playback_time {
+   my ($seconds) = @_;
+   my ($whole, $fraction) = split /\./, seconds_text(abs($seconds));
+   return sprintf('%s%02d:%02d:%02d.%s', $seconds < 0 ? '-' : '',
+      int($whole / 3600), int($whole / 60) % 60, $whole % 60, $fraction);
+}
+
+sub show_cut_points {
+   my ($seconds, $start, $points, $best, $limit) = @_;
+   print "Lossless cut points for ", playback_time($seconds), "\n";
+   for my $side (qw(Before Exact After)) {
+      my $point = $points->{$side};
+      if (!$point) {
+         printf "  %-6s  none found within %d s\n", $side, $limit unless $side eq 'Exact';
+         next;
+      }
+      my $elapsed = playback_time($point->{packet}{pts_time} - $start);
+      my $offset = ($point->{delta} > 0 ? '+' : '') . seconds_text($point->{delta});
+      printf "  %-6s  %-15s %10s s%s\n", $side, $elapsed, $offset, $side eq $best ? '  <-- selected' : '';
+   }
+}
+
+sub nearest_keyframe {
+   my ($file, $seconds, $start, $duration) = @_;
+   # User times are elapsed. Packet timestamps and read_intervals are absolute.
+   my $target = $start + $seconds;
+   my $limit = 80;
+   my %points;
+   my ($best, $distance);
+   for (my $win = 5; $win <= $limit; $win *= 2) {
+      my $from = $seconds > $win ? sprintf('%.6f', $target - $win) : '';
+      # ffprobe excludes the end timestamp. Include both edges of the window.
+      my $interval = $from . '%' . sprintf('%.6f', $target + $win + 0.000001);
+      for my $packet (video_packets($file, $interval)) {
+         next unless key_packet($packet) && defined $packet->{pts_time};
+         my $pts = $packet->{pts_time};
+         my $delta = 0 + sprintf('%.6f', $pts - $target);
+         next if abs($delta) > $win;  # ffprobe can seek before the requested interval
+         my $side = $delta < 0 ? 'Before' : $delta > 0 ? 'After' : 'Exact';
+         next if $points{$side} && abs($points{$side}{delta}) <= abs($delta);
+         $points{$side} = { packet => $packet, delta => $delta };
+         # Keep the later keyframe on a tie.
+         if (!$best || abs($delta) < $distance || $delta == $distance) {
+            ($best, $distance) = ($side, abs($delta));
          }
       }
-   die "no best pts_time found; invalid ffprobe -show_entries frame=XXX?\n" unless defined $best;
-   if( defined $best && $best < $t0 || $best > $t1 ) {
-      $best = undef;
-      }
-   else {
-      print "vid_keyframe_before_rd_intvl= $best\n" if $verb;
-      }
-   return $best;
+      # Even an exact cut has neighboring alternatives worth showing.
+      last if ($points{Before} || $seconds <= $win)
+           && ($points{After} || (defined $duration && $seconds + $win >= $duration));
    }
+   die "No video keyframe within $limit seconds of $seconds in $file\n" unless $best;
+   show_cut_points($seconds, $start, \%points, $best, $limit);
+   return $points{$best}{packet};
+}
 
-sub rp_before { my($ifnm, $ofnm, $tms) = @_;
-   for( my $win=5; $win<90; $win *= 2 ) {
-      my $ts = vid_keyframe_before_rd_intvl($ifnm, max( $tms - $win, 0 ), $tms, $tms + $win);
-      if( $ts ) {
-         rmvpfx($ifnm,$ofnm,$ts);
-         return;
-         }
-      }
-   die "best_kf_in_window not found\n";
-   }
+sub rmvpfx {
+   my ($source, $output, $seconds) = @_;
+   $source = File::Spec->rel2abs($source);
+   $output = File::Spec->rel2abs($output);
+   my @src = stat $source or die "Cannot stat $source: $!\n";
+   my @dst = stat $output;
+   die "Input and output are the same file\n" if @dst && $src[0] == $dst[0] && $src[1] == $dst[1];
+
+   # Use the same first non-cover video as ffprobe, even when a different
+   # track is marked default. Leave FFmpeg's audio and subtitle selection alone.
+   my $info = probe($source, '-select_streams', 'V', '-show_entries', 'format=start_time,duration:stream=index');
+   my @videos = @{$info->{streams} // []};
+   shift @videos or die "No video stream in $source\n";
+   my @discard = map { ('-discard:' . $_->{index}, 'all') } @videos;
+   my $start = $info->{format}{start_time} // 0;
+   my $key = nearest_keyframe($source, $seconds, $start, $info->{format}{duration});
+   my $pts = $key->{pts_time};
+   my $hash = $key->{data_hash} or die "Missing source packet hash at $pts\n";
+   my $work = File::Temp->newdir('.pffp-XXXXXXXX', DIR => dirname($output));
+   my $temp = File::Spec->catfile("$work", 'cut' . extof($output));
+
+   # Input seeking can land a whole GOP early (e.g. Matroska with B-frames).
+   # Discard preroll on every stream, including audio, at the exact source PTS.
+   my @cmd = ('ffmpeg', '-nostdin', '-v', 'error', @discard, '-seek_timestamp', '1',
+      '-ss', $pts, '-i', $source, '-c', 'copy', '-copypriorss', '0', $temp);
+   print "@cmd\n" if $verb;
+   system(@cmd) == 0 or die "ffmpeg failed cutting $source at $pts\n";
+
+   # Publishing a playlist without its staged segments would break it.
+   opendir my $dir, "$work" or die "Cannot inspect $work: $!\n";
+   my @files = grep { $_ ne '.' && $_ ne '..' } readdir $dir;
+   closedir $dir;
+   die "Expected a single output file for $output\n" unless @files == 1 && -f $temp && -s _;
+
+   # The muxer can rebase timestamps. Compare the compressed packet itself.
+   my ($first) = video_packets($temp, '%+#1');
+   die "First video packet does not match the selected keyframe at $pts\n"
+      unless $first && key_packet($first) && ($first->{data_hash} // '') eq $hash;
+   rename $temp, $output or die "Cannot publish $output: $!\n";
+   print "Verified keyframe at ", playback_time($pts - $start), " -> $output\n";
+}
 
 # argv design:
 # --if=input_filename
@@ -154,7 +236,7 @@ sub rp_before { my($ifnm, $ofnm, $tms) = @_;
 # --tm=time
 my %steptbl = (
    cp   => sub { copy($ifnm,$ofnm); },
-   rp   => sub { rp_before($ifnm,$ofnm,$tms); },
+   rp   => sub { rmvpfx   ($ifnm,$ofnm,$tms); },
    rs   => sub { rmvsfx   ($ifnm,$ofnm,$tms); },
    pr   => sub { ffp_vidfprint($ifnm); },
    ofpr => sub { ffp_vidfprint($ofnm); },
@@ -166,7 +248,7 @@ my %steptbl = (
 my $steps = 0;
 sub step { my($arg) = @_; ++$steps;
    $ifnm or die "--if not set when step[$steps]=$arg\n";
-   $fext = extof( $ifnm ); # includes leading '.'
+   $fext = extof( $ifnm ) // die "Missing filename extension: $ifnm\n"; # includes leading '.'
    $ofnm //= "out";
    $ofnm .= $fext unless $ofnm =~ m|\Q$fext\E$|;
    $tm //= 0;
@@ -176,7 +258,11 @@ sub step { my($arg) = @_; ++$steps;
    $sub->( $arg );
    }
 
-GetOptions( 'if=s' => \$ifnm, 'of=s' => \$ofnm, 'tm=s' => \$tm, 'verb=i' => \$verb, '<>' => \&step );
+GetOptions( 'if=s' => \$ifnm, 'of=s' => \$ofnm, 'tm=s' => \$tm, 'verb=i' => \$verb, '<>' => sub {
+   # Getopt::Long catches callback exceptions and continues to the next step.
+   # A failed cut must stop the chain before o2i can reuse a stale output.
+   eval { step(@_); 1 } or do { warn $@; exit 1; };
+} ) or exit 1;
 
 if( $steps == 0 ) {
    print "no steps specified, use ", join( ' ', sort keys %steptbl ), "\n";
