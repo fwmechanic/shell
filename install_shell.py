@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import stat
 import sys
 import tempfile
@@ -41,6 +42,24 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def install_notice(prefix):
+    return f"""Installed shell commands
+
+These are read-only copies. Edit the originals in the source checkout.
+To test a change there, run ./program with the command's actual name.
+
+    cd {shlex.quote(str(SOURCE))}
+    make check
+    make install prefix={shlex.quote(str(prefix))}
+    make verify prefix={shlex.quote(str(prefix))}
+
+Review your changes before installing. The installer copies the working
+files, including uncommitted edits. It skips unchanged files and refuses
+to overwrite locally edited copies. If you edited a copy here, compare
+it with the original and save your changes before moving it aside.
+""".encode()
+
+
 def update(action, prefix):
     dest = prefix / "bin"
     record = prefix / "installed.json"
@@ -53,6 +72,7 @@ def update(action, prefix):
     planned = json.loads(read_file(pending)) if os.path.lexists(pending) else {}
     wanted = {}
     if action != "uninstall":
+        wanted["README"] = install_notice(prefix), 0o400
         commands = names(SOURCE / "commands.txt")
         if os.path.lexists(local):
             commands += names(local)
@@ -61,7 +81,7 @@ def update(action, prefix):
             if name in wanted:
                 sys.exit(f"Duplicate install entry {name}")
             data = read_file(SOURCE / name)
-            mode = 0o600 if name in MODULES else 0o700
+            mode = 0o400 if name in MODULES else 0o500
             wanted[name] = data, mode
         for directory in dict.fromkeys(os.get_exec_path()):
             other = Path(directory).resolve()

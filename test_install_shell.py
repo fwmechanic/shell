@@ -1,4 +1,6 @@
+import json
 import os
+import stat
 from pathlib import Path
 import shutil
 import subprocess
@@ -60,12 +62,51 @@ class Installation(unittest.TestCase):
         self.assertFalse((self.bin / "first").exists())
         second.unlink()
         self.invoke()
+        second.chmod(0o700)
         second.write_text("changed locally")
         (self.src / "first").write_text("updated")
         self.invoke(success=False)
         self.invoke("uninstall", False)
         self.assertEqual((self.bin / "first").read_text(), "first")
         self.assertEqual(second.read_text(), "changed locally")
+
+    def test_upgrade_writable_install(self):
+        self.invoke()
+        notice = self.bin / "README"
+        self.assertIn(str(self.src), notice.read_text())
+        self.assertIn(str(self.prefix), notice.read_text())
+        self.assertFalse((self.src / "README").exists())
+        # Recreate the previous writable installation and its original manifest.
+        record = self.prefix / "installed.json"
+        old = json.loads(record.read_text())
+        del old["README"]
+        record.write_text(json.dumps(old))
+        notice.unlink()
+        for path in self.bin.iterdir():
+            path.chmod(0o600 if path.suffix == ".pm" else 0o700)
+        self.invoke("verify", False)
+        self.invoke()
+        self.invoke("verify")
+        self.assertTrue(notice.is_file())
+        for path in self.bin.iterdir():
+            expected = 0o400 if path == notice or path.suffix == ".pm" else 0o500
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), expected, path.name)
+
+    def test_protect_the_notice(self):
+        self.bin.mkdir(parents=True)
+        notice = self.bin / "README"
+        notice.write_text("unrelated")
+        self.invoke(success=False)
+        self.assertEqual(notice.read_text(), "unrelated")
+        notice.unlink()
+        self.invoke()
+        notice.chmod(0o600)
+        notice.write_text("edited")
+        self.invoke("verify", False)
+        self.invoke(success=False)
+        self.invoke("uninstall", False)
+        self.assertEqual(notice.read_text(), "edited")
+        self.assertTrue((self.bin / "first").exists())
 
     def test_reject_bad_sources_and_links(self):
         (self.src / "commands.txt").write_text("../first\n")
