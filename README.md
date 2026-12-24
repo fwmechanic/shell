@@ -1,5 +1,32 @@
 # My "git for Windows" and Linux Bash (and Perl) scripts
 
+## Installing on Linux
+
+Run `make check`, then `make install` as your own user. Put
+`~/.local/shell/bin` in PATH at the old checkout's position.
+`make verify` compares the installed files with this working tree.
+`make uninstall` removes only files owned by this installation.
+For a trial run, pass `prefix=/some/empty/directory` to the install,
+verify and uninstall targets.
+
+Run `program` for the installed copy and `./program` for the development
+version. For commands like `viddiv` that call other commands by name, use
+`PATH="$PWD:$PATH" ./viddiv ...` to test development versions together.
+The PATH change lasts for that command only. Review the working tree,
+including local edits, before installing. The installer copies the files
+on disk, including uncommitted edits.
+
+List public command filenames in `commands.txt`, one per line. For personal
+additions, list their filenames in `~/.local/shell/local.commands`.
+Both lists refer to files at the root of this repository.
+Keep helper modules alongside their callers. The installer copies the Perl
+modules without execute permission. It reports other executables on PATH
+with matching names and refuses to overwrite unrelated files or edited
+copies. Move any conflicting file aside after inspecting it.
+Removing a name from the lists retires its copy at the next install.
+Keep `installed.json` in the installation directory. After an interrupted
+update, rerun `make install`.
+
 ## Why
 
 Modern (4.x) Bash + common linux/unix'ish cmdline utilities [(GNU coreutils](https://en.wikipedia.org/wiki/List_of_GNU_Core_Utilities_commands), Perl 5) which are a default part of both Linux and "git for Windows" (hereinafter: "git bash") environments provide me with a time-proven least common denominator toolkit for getting things done **robustly with minimal lines of code.**
