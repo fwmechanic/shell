@@ -1,8 +1,8 @@
 #!/usr/bin/python3 -I
-"""ai-restore -- reopen the Claude Code, Codex and agy (Antigravity CLI) TUI
-sessions that were open when the machine last went down, each in its own
-WezTerm window. Checks internet access and offers any Codex upgrade once
-before opening windows. Use -n to list sessions offline. After a session
+"""ai-restore -- reopen the Claude Code, Codex, agy (Antigravity CLI) and
+sandboxed Oh My Pi (OMP) TUI sessions that were open when the machine last
+went down, each in its own WezTerm window. Checks internet access and offers
+any Codex upgrade once before opening windows. Use -n to list sessions offline. After a session
 exits, press Up then Enter in that window to retry.
 
 If nothing was open when the last boot ended (you rebooted again before
@@ -38,6 +38,14 @@ Evidence (all written by the tools themselves, all from BEFORE that boot ended):
            Exit logged at the shutdown instant, or no exit but heard from in
            the last 8 minutes == it was open.  An exit right after /quit or
            /exit in ~/.gemini/antigravity-cli/history.jsonl was you closing it.
+  OMP      Sandboxed OMP runs in a Podman container.  Podman's user-journal
+           start event names the host checkout and session directory through
+           its bind mounts; the directory basename gives the launch flags.
+           A container died event near shutdown, or an OMP session_exit near
+           shutdown, confirms the session was open.  Session_activation records
+           (including in-TUI switches) identify the current session in that
+           container, and a committed-head record carries the structured page
+           identity.  Missing container death evidence alone is unconfirmed.
 
 Anything after that boot ended (sessions you have opened since) is ignored as
 evidence.  It is consulted only so a session that is already running again is
@@ -52,6 +60,7 @@ usage: ai-restore            list, then ask which to open (Enter = confirmed)
 import argparse
 import codecs
 import collections
+import fcntl
 import glob
 import json
 import os
@@ -687,6 +696,390 @@ def agy_open_now():
     return live
 
 
+# -------------------------------------------------------------------- OMP ---
+
+PODMAN_JOURNAL = "SYSLOG_IDENTIFIER=podman"
+OMP_MODES = (
+    ("sessions-offline-omp-flash-", ("--offline", "--flash-only")),
+    ("sessions-offline-omp-", ("--offline",)),
+    ("sessions-omp-flash-", ("--flash-only",)),
+    ("sessions-omp-", ()),
+)
+OMP_HASH = re.compile(r"[0-9a-f]{64}")
+OMP_PAGE_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,79}")
+OMP_NO_PAGE = "No discussion page is connected."
+OMP_PAGE_SENTENCE = re.compile(r"The only selected kit page is ([^\s]+?)\. Re-read it before answering\.")
+OMP_AGENTS_OPEN = '<file path="/tmp/home/.omp/agent/AGENTS.md">'
+OMP_FILE_CLOSE = "</file>"
+PODMAN_ID = re.compile(r"[0-9a-f]{12,64}")
+OMP_WARNING = None
+
+
+class OmpJournalError(Exception):
+    pass
+
+
+def podman_events(since, until=None):
+    """Podman container lifecycle records from the user journal."""
+    cmd = ["journalctl", "--user", "-o", "json", PODMAN_JOURNAL, "--since", f"@{int(since)}"]
+    if until is not None:
+        cmd += ["--until", f"@{int(until)}"]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise OmpJournalError(str(exc)) from exc
+    if result.returncode != 0:
+        raise OmpJournalError(result.stderr.strip() or f"journalctl exited {result.returncode}")
+    events = []
+    for line in result.stdout.splitlines():
+        d = _json(line)
+        if not d:
+            continue
+        try:
+            ts = int(d["__REALTIME_TIMESTAMP"]) / 1e6
+        except (KeyError, TypeError, ValueError):
+            continue
+        event, cid = d.get("PODMAN_EVENT"), d.get("PODMAN_ID")
+        if not isinstance(event, str) or not isinstance(cid, str) or not PODMAN_ID.fullmatch(cid):
+            continue
+        events.append(dict(ts=ts, event=event, id=cid, cmd=d.get("_CMDLINE")))
+    events.sort(key=lambda e: e["ts"])
+    return events
+
+
+def omp_path(value):
+    if not isinstance(value, str) or not value.startswith("/") or any(c in value for c in "\0\r\n"):
+        return None
+    if ".." in value.split("/"):
+        return None
+    path = os.path.normpath(value)
+    return path if path not in ("", "/") else None
+
+
+def podman_mounts(cmdline):
+    """Return the validated /work and /sessions bind-mount sources."""
+    found, conflicting = {}, False
+
+    def add(src, dst):
+        nonlocal conflicting
+        src = omp_path(src)
+        if not src or dst not in ("/work", "/sessions"):
+            return
+        if dst in found and found[dst] != src:
+            conflicting = True
+        found[dst] = src
+
+    if isinstance(cmdline, list):
+        for token in (str(x) for x in cmdline):
+            if token.startswith("--mount="):
+                token = token[len("--mount="):]
+            if not token.startswith("type=bind,"):
+                continue
+            fields = {}
+            for part in token.split(","):
+                key, sep, value = part.partition("=")
+                if sep:
+                    fields[key] = value
+            add(fields.get("src") or fields.get("source"),
+                fields.get("dst") or fields.get("target") or fields.get("destination"))
+    elif isinstance(cmdline, str):
+        # journal _CMDLINE is flattened with spaces, so paths with spaces
+        # cannot be recovered by ordinary shell tokenization.
+        for match in re.finditer(
+                r"type=bind,(?:src|source)=([^,]*),(?:dst|target|destination)=(/work|/sessions)(?=,|\s|$)",
+                cmdline):
+            add(match.group(1), match.group(2))
+        for match in re.finditer(
+                r"type=bind,(?:dst|target|destination)=(/work|/sessions),"
+                r"(?:src|source)=([^,]*?)(?=,|\s|$)", cmdline):
+            add(match.group(2), match.group(1))
+    else:
+        return {}
+    return {} if conflicting else found
+
+
+def omp_mode(sessions):
+    if os.path.dirname(sessions) != f"{HOME}/.local/state/pi-vm" or os.path.islink(sessions):
+        return None
+    base = os.path.basename(sessions)
+    for prefix, flags in OMP_MODES:
+        if base.startswith(prefix):
+            if OMP_HASH.fullmatch(base[len(prefix):]):
+                return flags
+    return None
+
+
+def omp_containers(events, boot_start, edge):
+    containers = {}
+    for event in sorted(events, key=lambda e: e["ts"]):
+        if event["event"] == "start":
+            if event["ts"] < boot_start - SLACK or event["ts"] > edge:
+                continue
+            mounts = podman_mounts(event["cmd"])
+            checkout, sessions = mounts.get("/work"), mounts.get("/sessions")
+            flags = omp_mode(sessions) if sessions else None
+            if (not checkout or not sessions or flags is None or not os.path.isdir(sessions)
+                    or re.fullmatch(r"/tmp/pi-[^/]+/empty", checkout)):
+                continue
+            containers[event["id"]] = dict(id=event["id"], start=event["ts"], ended=None, died=False,
+                                           checkout=checkout, sessions=sessions, flags=flags)
+        elif event["event"] in ("died", "remove"):
+            container = containers.get(event["id"])
+            if container and container["ended"] is None:
+                # Cleanup ends liveness, but may occur long after the process died.
+                container["ended"] = event["ts"]
+                container["died"] = event["event"] == "died"
+    return list(containers.values())
+
+
+def omp_page_identity(heads):
+    """Return (page or None, problem or None) from committed-head records only."""
+    pages, ordinary = set(), False
+    for entry in heads:
+        data = entry.get("data")
+        blocks = data.get("systemPrompt") if isinstance(data, dict) else None
+        if isinstance(blocks, str):
+            blocks = [blocks]
+        if not isinstance(blocks, list):
+            continue
+        for block in blocks:
+            if not isinstance(block, str):
+                continue
+            position = 0
+            while True:
+                start = block.find(OMP_AGENTS_OPEN, position)
+                if start < 0:
+                    break
+                begin = start + len(OMP_AGENTS_OPEN)
+                end = block.find(OMP_FILE_CLOSE, begin)
+                if end < 0:
+                    break
+                section = block[begin:end]
+                if OMP_NO_PAGE in section:
+                    ordinary = True
+                pages.update(m.group(1) for m in OMP_PAGE_SENTENCE.finditer(section))
+                position = end + len(OMP_FILE_CLOSE)
+    if pages:
+        if ordinary:
+            return None, "conflicting discussion page evidence in committed head"
+        if len(pages) != 1:
+            return None, "multiple discussion pages in committed head"
+        page = next(iter(pages))
+        if not OMP_PAGE_NAME.fullmatch(page):
+            return None, "invalid discussion page name in committed head"
+        return page, None
+    if ordinary:
+        return None, None
+    return None, "no discussion page identity in committed head"
+
+
+def scan_omp_session(path, edge, now_start):
+    title, header, starts, exits, heads = None, None, [], [], []
+    last_pre, later, now_last = None, False, None
+    with open(path, "rb") as f:
+        for raw in f:
+            d = _json(raw)
+            if d is None:
+                continue
+            kind = d.get("type")
+            ts = _ts(d)
+            if kind == "title":
+                value = d.get("title")
+                if isinstance(value, str) and value.strip() and title is None:
+                    title = value.strip()
+                continue
+            if kind == "session" and header is None:
+                header = d
+                value = d.get("title")
+                if isinstance(value, str) and value.strip() and title is None:
+                    title = value.strip()
+            if ts is not None:
+                if ts <= edge:
+                    if not (kind == "custom" and d.get("customType") == "session_exit"):
+                        last_pre = ts if last_pre is None else max(last_pre, ts)
+                elif ts < now_start:
+                    later = True
+                else:
+                    now_last = ts if now_last is None else max(now_last, ts)
+            if kind != "custom":
+                continue
+            custom = d.get("customType")
+            if custom == "session_activation" and ts is not None:
+                starts.append(ts)
+            elif custom == "session_exit":
+                if ts is None:
+                    data = d.get("data")
+                    recorded = data.get("recordedAt") if isinstance(data, dict) else None
+                    if isinstance(recorded, str):
+                        try:
+                            ts = iso(recorded)
+                        except ValueError:
+                            ts = None
+                if ts is not None:
+                    exits.append(ts)
+            elif custom == "committed-head" and (ts is None or ts <= edge):
+                heads.append(d)
+    if header is None:
+        return None
+    sid = header.get("id")
+    if not isinstance(sid, str) or not UUID.fullmatch(sid):
+        return None
+    header_ts = _ts(header)
+    if header_ts is not None:
+        starts.append(header_ts)
+    page, problem = omp_page_identity(heads)
+    # Keep this activation in the ranking so a bad file cannot revive an older session.
+    if not path.endswith(f"_{sid}.jsonl"):
+        problem = "OMP session ID does not match its filename"
+    return dict(path=path, id=sid, title=title or "", starts=sorted(set(starts)),
+                exits=sorted(set(exits)), page=page, problem=problem,
+                last=last_pre, later=later, now_last=now_last)
+
+
+def omp_sessions(container, edge, now_start):
+    metas = []
+    try:
+        names = os.listdir(container["sessions"])
+    except OSError:
+        return metas
+    for name in names:
+        if not name.endswith(".jsonl"):
+            continue
+        path = os.path.join(container["sessions"], name)
+        try:
+            if (os.path.islink(path) or not os.path.isfile(path)
+                    or os.path.getmtime(path) < container["start"] - SLACK):
+                continue
+            meta = scan_omp_session(path, edge, now_start)
+        except OSError:
+            continue
+        if meta:
+            metas.append(meta)
+    return metas
+
+
+def omp_pick_sessions(metas, container, edge, cutoff, window_end):
+    low = container["start"]
+    ranked = []
+    for meta in metas:
+        starts = [t for t in meta["starts"] if low <= t <= window_end]
+        if not starts:
+            continue
+        ranked.append((max(starts), meta))
+    if not ranked:
+        return []
+    top = max(item[0] for item in ranked)
+    picked = [item for item in ranked if item[0] == top]
+    results = []
+    for start, meta in picked:
+        exits = [t for t in meta["exits"] if start <= t <= edge]
+        if any(t < cutoff for t in exits):
+            continue                             # the latest activation was closed before shutdown
+        results.append(dict(meta=meta, start=start, exits=exits, tied=len(picked) > 1))
+    return results
+
+
+def omp_resume(container, page, sid):
+    parts = [shlex.quote(f"{HOME}/.local/bin/omp"), *container["flags"]]
+    if page is not None:
+        parts += ["--page", shlex.quote(page)]
+    parts += ["--resume", shlex.quote(sid)]
+    return " ".join(parts)
+
+
+def scan_omp(w, events=None):
+    global OMP_WARNING
+    edge = w["end"] + SLACK
+    if events is None:
+        try:
+            events = podman_events(w["start"] - SLACK, edge)
+        except OmpJournalError as exc:
+            if OMP_WARNING is None:
+                OMP_WARNING = str(exc)
+                print(f"ai-restore: can't check OMP sessions in the user journal: {exc}", file=sys.stderr)
+            return []
+    cutoff = w["shutdown"] - SLACK
+    containers = [c for c in omp_containers(events, w["start"], edge)
+                  if c["ended"] is None or c["ended"] >= cutoff]
+    overlapping = collections.Counter(c["sessions"] for c in containers)
+    found = []
+    for container in containers:
+        overlap = overlapping[container["sessions"]] > 1
+        metas = omp_sessions(container, edge, w["now_start"])
+        window_end = min(container["ended"], w["shutdown"]) if container["ended"] is not None else w["shutdown"]
+        for candidate in omp_pick_sessions(metas, container, edge, cutoff, window_end):
+            meta = candidate["meta"]
+            died_at_shutdown = container["died"]  # earlier deaths were filtered above
+            exit_at_shutdown = any(t >= cutoff for t in candidate["exits"])
+            confirmed = ((died_at_shutdown or exit_at_shutdown) and not candidate["tied"]
+                         and not meta["problem"] and not overlap)
+            why = []
+            if meta["problem"]:
+                why.append(meta["problem"])
+            if candidate["tied"]:
+                why.append("multiple OMP sessions started at the same time")
+            if overlap:
+                why.append("overlapping Podman container records for its session directory")
+            if not died_at_shutdown and not exit_at_shutdown:
+                why.append("no container death or OMP exit recorded at shutdown")
+            why += since_notes(meta["later"], meta["now_last"])
+            blocked = meta["problem"] is not None
+            found.append(dict(tool="omp", id=meta["id"], cwd=container["checkout"],
+                              status="confirmed" if confirmed else "unconfirmed",
+                              title=meta["title"], last=meta["last"] or candidate["start"],
+                              cmd=None if blocked else omp_resume(container, meta["page"], meta["id"]),
+                              why=why, gone=False, blocked=blocked,
+                              blocked_reason=meta["problem"],
+                              offline="--offline" in container["flags"]))
+    unique = {}
+    for item in found:
+        previous = unique.get(item["id"])
+        if previous is None:
+            unique[item["id"]] = item
+            continue
+        if previous["status"] == "confirmed":
+            previous["status"] = "unconfirmed"
+        for note in item["why"]:
+            if note not in previous["why"]:
+                previous["why"].append(note)
+        if item["blocked"]:
+            previous.update(blocked=True, blocked_reason=item["blocked_reason"], cmd=None)
+    return list(unique.values())
+
+
+def omp_checkout_busy(path):
+    """Pi and OMP share an exclusive checkout lock, even at an empty prompt."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
+    except OSError:
+        return True
+    return False
+
+
+def block_omp(items, reason):
+    for item in items:
+        if item["tool"] == "omp":
+            item.update(blocked=True, blocked_reason=reason, cmd=None)
+
+
+def omp_open_now(w):
+    now = time.time()
+    edge = now + SLACK
+    events = podman_events(w["now_start"] - SLACK)
+    live = {}
+    for container in omp_containers(events, w["now_start"], edge):
+        if container["ended"] is not None:
+            continue
+        for candidate in omp_pick_sessions(omp_sessions(container, edge, w["now_start"]),
+                                           container, edge, now, now):
+            live[candidate["meta"]["id"]] = container["id"][:12]
+    return live
+
+
 # ------------------------------------------------------------ WAN precheck ---
 
 def require_wan():
@@ -750,7 +1143,7 @@ def parse_choice(text, n):
 def scan(w):
     with tempfile.TemporaryDirectory(prefix="ai-restore-", dir=os.environ.get("XDG_RUNTIME_DIR")) as tmp:
         codex, orphans, horizon = scan_codex(w, tmp)
-    return scan_claude(w) + codex + scan_agy(w), orphans, horizon
+    return scan_claude(w) + codex + scan_agy(w) + scan_omp(w), orphans, horizon
 
 
 def main():
@@ -777,16 +1170,22 @@ def main():
             print(f"Boot {idx} ended {fmt(w['shutdown'], True)} after {span(w['end'] - w['start'])}:"
                   f" nothing was open then.")
         else:
-            print("\nNo Claude, Codex or agy sessions were open at the end of any of those boots.")
+            print("\nNo Claude, Codex, agy or OMP sessions were open at the end of any of those boots.")
             if horizon and w["shutdown"] < horizon:
                 print(f"(Codex's log only reaches back to {fmt(horizon)}, so older Codex sessions can't be seen.)")
             if min(boots) < tried[-1]:
                 print(f"Older boots go back to {min(boots)}: try --boot.")
             return
-    live_checks = {"claude": claude_open_now, "codex": codex_open_now, "agy": agy_open_now}
+    live_checks = {"claude": claude_open_now, "codex": codex_open_now, "agy": agy_open_now,
+                   "omp": lambda: omp_open_now(w)}
     open_now = {}
-    for check in live_checks.values():
-        open_now.update(check())
+    for tool, check in live_checks.items():
+        try:
+            open_now.update(check())
+        except OmpJournalError as exc:
+            print(f"ai-restore: OMP sessions disabled: can't read Podman events from the user journal ({exc})",
+                  file=sys.stderr)
+            block_omp(items, f"OMP unavailable: can't read Podman events ({exc})")
 
     print(f"Boot {w['index']} ended {fmt(w['shutdown'], True)}: {w['how']}.")
     if not w["clean"]:
@@ -797,11 +1196,15 @@ def main():
     todo = [i for i in items if i["id"] not in open_now]
     todo.sort(key=lambda i: (i["status"] != "confirmed", i["tool"], -(i["last"] or 0)))
     for i in todo:
-        i["ok"] = bool(i["cwd"]) and os.path.isdir(i["cwd"]) and not i.get("gone")
+        if (i["tool"] == "omp" and not i.get("blocked") and os.path.isdir(i["cwd"])
+                and omp_checkout_busy(i["cwd"])):
+            block_omp([i], "checkout busy or unavailable")
+        i["ok"] = (bool(i["cwd"]) and os.path.isdir(i["cwd"]) and not i.get("gone")
+                   and not i.get("blocked"))
         i["default"] = i["status"] == "confirmed" and i["ok"]
 
     if not todo and not again:
-        print("\nNo Claude, Codex or agy sessions were open then.")
+        print("\nNo Claude, Codex, agy or OMP sessions were open then.")
     if todo:
         print("\nOpen when it went down:\n")
         for n, i in enumerate(todo, 1):
@@ -809,14 +1212,19 @@ def main():
             print(f" {mark}{n:>2}  {i['tool']:<6} {i['id'][:8]}  {tilde(i['cwd']):<36} "
                   f"{fmt(i['last']) if i['last'] else '':<11}  {one_line(i['title'], 50)}")
             notes = list(i["why"])
-            if not i["ok"]:
+            if i.get("blocked"):
+                if i["blocked_reason"] not in notes:
+                    notes.append(i["blocked_reason"])
+            elif not i["ok"]:
                 notes.append("directory or conversation file no longer exists")
             if notes:
                 print(f"{'':26}({'; '.join(notes)})")
     if again:
         print("\nAlready running again now (left alone):")
         for i in again:
-            print(f"      {i['tool']:<6} {i['id'][:8]}  {tilde(i['cwd']):<36} pid {open_now[i['id']]:<8} "
+            owner = open_now[i["id"]]
+            where = f"container {owner}" if isinstance(owner, str) else f"pid {owner}"
+            print(f"      {i['tool']:<6} {i['id'][:8]}  {tilde(i['cwd']):<36} {where:<14} "
                   f"{one_line(i['title'], 44)}")
     if orphans:
         print(f"\n{len(orphans)} more Codex process(es) were running, but Codex's log doesn't say which"
@@ -848,22 +1256,38 @@ def main():
             if picked is not None:
                 break
             print("  ?")
-    tools = {todo[n - 1]["tool"] for n in picked if todo[n - 1]["ok"]}
-    if tools:
+    selected = [todo[n - 1] for n in picked if todo[n - 1]["ok"]]
+    tools = {i["tool"] for i in selected}
+    if any(not (i["tool"] == "omp" and i.get("offline")) for i in selected):
         require_wan()
     if "codex" in tools:
         offer_codex_update()
     # Any selected session may have reopened while the user decided or npm ran.
+    disabled = {}
     for tool in tools:
-        open_now.update(live_checks[tool]())
+        try:
+            open_now.update(live_checks[tool]())
+        except OmpJournalError as exc:
+            disabled[tool] = str(exc)
+            print(f"ai-restore: skipping {tool} sessions: can't read Podman events from the user journal ({exc})",
+                  file=sys.stderr)
+    opening = set()
     for n in picked:
         i = todo[n - 1]
+        if i["tool"] in disabled:
+            print(f"  skip {n}: {i['tool']} disabled (can't read Podman events)")
+            continue
         if i["id"] in open_now:
             print(f"  skip {n}: already running")
             continue
         if not i["ok"]:
-            print(f"  skip {n}: {tilde(i['cwd'])} or its conversation file is gone")
+            print(f"  skip {n}: {i.get('blocked_reason') or (tilde(i['cwd']) + ' or its conversation file is gone')}")
             continue
+        if i["tool"] == "omp":
+            if i["cwd"] in opening or omp_checkout_busy(i["cwd"]):
+                print(f"  skip {n}: checkout busy or unavailable")
+                continue
+            opening.add(i["cwd"])
         print(f"  {n}: {i['cmd']}  in {tilde(i['cwd'])}  -> {spawn(i, w)}")
 
 
