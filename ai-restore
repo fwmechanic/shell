@@ -1,0 +1,871 @@
+#!/usr/bin/python3 -I
+"""ai-restore -- reopen the Claude Code, Codex and agy (Antigravity CLI) TUI
+sessions that were open when the machine last went down, each in its own
+WezTerm window. Checks internet access and offers any Codex upgrade once
+before opening windows. Use -n to list sessions offline. After a session
+exits, press Up then Enter in that window to retry.
+
+If nothing was open when the last boot ended (you rebooted again before
+reopening anything), it steps back to the most recent boot that ended with
+sessions open, and says which boots it skipped.
+
+Session discovery is passive. It reads the journal and the records the tools write themselves,
+and changes nothing in ~/.claude, ~/.codex or ~/.gemini.  Codex's sqlite databases are
+copied to a private temp dir and only the copies are queried; the live files
+are never opened by sqlite.
+
+Evidence (all written by the tools themselves, all from BEFORE that boot ended):
+  journal  When the previous boot ended, and whether it was a clean
+           reboot/poweroff (systemd-logind "System is rebooting.") or a
+           crash/hang/power loss.
+  Claude   On SIGTERM every open session appends `last-prompt` + `cost-state`
+           to its transcript.  If the file hasn't been written since, its mtime
+           is that exit; if you reopened it after boot, the exit time comes from
+           cost-state (totalDuration sums every run's wall-clock length, so a
+           run's length is the difference between consecutive cost-states).
+           Exiting at the shutdown instant == it was open at reboot.  A
+           transcript active during that boot with no exit record, and no
+           /exit, /quit or /clear in ~/.claude/history.jsonl, is listed as
+           UNCONFIRMED (killed hard, or the machine hung).
+  Codex    Every Codex process writes a heartbeat to ~/.codex/logs_2.sqlite
+           about once a minute, tagged pid:<pid>:<uuid>, plus thread-tagged
+           lines.  A process heard from in the last 3 minutes before shutdown
+           was open; its most recent top-level thread is the conversation.
+  agy      Every agy process writes its own glog file,
+           ~/.gemini/antigravity-cli/log/cli-<start>.log, naming its workspace
+           and conversation.  Even idle it polls the model list (and logs it)
+           about every 6 minutes, and on exit it logs "CLI program exited".
+           Exit logged at the shutdown instant, or no exit but heard from in
+           the last 8 minutes == it was open.  An exit right after /quit or
+           /exit in ~/.gemini/antigravity-cli/history.jsonl was you closing it.
+
+Anything after that boot ended (sessions you have opened since) is ignored as
+evidence.  It is consulted only so a session that is already running again is
+not opened a second time, and to note one you reopened and closed again in a
+boot that was skipped.
+
+usage: ai-restore            list, then ask which to open (Enter = confirmed)
+       ai-restore -n         list only
+       ai-restore -y         select confirmed sessions (upgrades still ask)
+       ai-restore --boot -2  exactly that boot's end, no stepping back
+"""
+import argparse
+import codecs
+import collections
+import glob
+import json
+import os
+import re
+import shlex
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime
+
+HOME = os.path.expanduser("~")
+CLAUDE_PROJECTS = f"{HOME}/.claude/projects"
+CLAUDE_LIVE = f"{HOME}/.claude/sessions"
+CODEX = f"{HOME}/.codex"
+AGY = f"{HOME}/.gemini/antigravity-cli"
+UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+SLACK = 5            # seconds of clock slop around the shutdown instant
+CODEX_ALIVE = 180    # an idle Codex TUI logs every ~60 s (max gap seen: 62 s)
+AGY_ALIVE = 480      # an idle agy logs a model-list poll every ~6 min (max gap seen: 6 min)
+MAX_STEP_BACK = 10   # boots with nothing open to step back over before giving up
+LATER = "you reopened it in a later boot and closed it again"
+
+
+def since_notes(later, now_last):
+    """Notes for a session you went back to after that boot ended (not evidence, just told)."""
+    notes = [LATER] if later else []
+    if now_last:
+        notes.append(f"you already reopened it this boot, last used {time.strftime('%H:%M', time.localtime(now_last))},"
+                     " and have left it")
+    return notes
+
+
+def die(msg):
+    print(f"ai-restore: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def fmt(ts, full=False):
+    return time.strftime("%a %Y-%m-%d %H:%M:%S" if full else "%m-%d %H:%M", time.localtime(ts))
+
+
+def tilde(p):
+    return "~" + p[len(HOME):] if p and (p == HOME or p.startswith(HOME + "/")) else (p or "?")
+
+
+def one_line(s, n):
+    s = " ".join((s or "").split())
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def iso(ts):
+    return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+
+
+def span(sec):
+    for unit, n in (("day", 86400), ("h", 3600), ("min", 60)):
+        if sec >= n:
+            v = round(sec / n)
+            return f"{v} {unit}{'s' if unit == 'day' and v > 1 else ''}"
+    return f"{round(sec)} s"
+
+
+# ---------------------------------------------------------------- journal ---
+
+def list_boots():
+    try:
+        out = subprocess.run(["journalctl", "--list-boots", "-o", "json", "--no-pager"],
+                             capture_output=True, text=True, check=True).stdout
+    except (OSError, subprocess.CalledProcessError) as e:
+        die(f"can't list boots from the journal: {e}")
+    return {b["index"]: b for b in json.loads(out)}
+
+
+def boot_window(boots, index):
+    """Times for boot `index` (negative): start, end, shutdown instant, clean?"""
+    if index >= 0 or index not in boots or index + 1 not in boots:
+        die(f"no boot {index} in the journal (have {min(boots)}..{max(boots)})")
+    b = boots[index]
+    w = dict(index=index, start=b["first_entry"] / 1e6, end=b["last_entry"] / 1e6,
+             next_start=boots[index + 1]["first_entry"] / 1e6, now_start=boots[0]["first_entry"] / 1e6,
+             clean=False, how="no clean-shutdown message in the journal (crash, hang or power loss)")
+    w["shutdown"] = w["end"]
+    out = subprocess.run(["journalctl", "-b", b["boot_id"], "-t", "systemd-logind", "-o", "json",
+                          "--no-pager", "--since", f"@{int(w['end']) - 900}"],
+                         capture_output=True, text=True).stdout
+    for line in out.splitlines():
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        m = d.get("MESSAGE")
+        if isinstance(m, str) and m.startswith("System is "):     # rebooting / powering down / halting
+            w.update(shutdown=int(d["__REALTIME_TIMESTAMP"]) / 1e6, clean=True, how=m.rstrip("."))
+    return w
+
+
+# ----------------------------------------------------------------- Claude ---
+
+def read_backward(path, block=1 << 20):
+    """Yield the file's lines from last to first."""
+    with open(path, "rb") as f:
+        f.seek(0, 2)
+        pos, rest = f.tell(), b""
+        while pos > 0:
+            n = min(block, pos)
+            pos -= n
+            f.seek(pos)
+            lines = (f.read(n) + rest).split(b"\n")
+            rest = lines.pop(0)          # possibly partial: completed by the next block
+            for line in reversed(lines):
+                if line.strip():
+                    yield line
+        if rest.strip():
+            yield rest
+
+
+def claude_launch_dir(path, fallback):
+    """The directory the session was started in: `claude --resume` must run
+    there, because the transcript lives under that directory's project folder."""
+    want = os.path.basename(os.path.dirname(path))
+    with open(path, "rb") as f:
+        for i, line in enumerate(f):
+            if i > 5000:
+                break
+            if b'"cwd"' not in line:
+                continue
+            try:
+                cwd = json.loads(line).get("cwd")
+            except ValueError:
+                continue
+            if cwd and re.sub(r"[^A-Za-z0-9]", "-", cwd) == want:
+                return cwd
+    return fallback
+
+
+TITLES = {"custom-title": "customTitle", "ai-title": "aiTitle", "last-prompt": "lastPrompt"}
+
+
+def _json(raw):
+    try:
+        d = json.loads(raw)
+    except ValueError:
+        return None
+    return d if isinstance(d, dict) else None
+
+
+def _ts(d):
+    ts = d.get("timestamp")
+    if isinstance(ts, str):
+        try:
+            return iso(ts)
+        except ValueError:
+            return None
+    return None
+
+
+def first_timestamp(path):
+    with open(path, "rb") as f:
+        for i, raw in enumerate(f):
+            if i > 500:
+                break
+            d = b'"timestamp"' in raw and _json(raw)
+            if d and _ts(d):
+                return _ts(d)
+    return None
+
+
+def scan_claude_transcript(path, w):
+    """How did this session's run that was live at the end of that boot end?
+
+    On exit Claude appends `last-prompt` + `cost-state`.  cost-state.totalDuration
+    is the wall-clock length of all runs so far (startTime stays at the first
+    run's start), so one run's length is the difference between consecutive
+    cost-states, and a resumed run writes timestamped records the moment it
+    starts.  If the file hasn't been touched since, its mtime IS the exit time."""
+    edge = w["end"] + SLACK
+    mtime = os.path.getmtime(path)
+    if (first_timestamp(path) or 0) > edge:
+        return None                                  # born after that boot ended
+    reopened = mtime > edge                          # written to again after the boot
+    exits, titles = [], {}   # exit records / titles from before the edge, after last_pre
+    last_pre = None          # last timestamped record from before that boot ended
+    prev = None              # the cost-state that ended the run before last_pre's run
+    starts = collections.deque(maxlen=64)            # earliest timestamped lines of that run
+    walked = 0
+    later = False            # used in a boot after that one but before this one
+    now_last = None          # last used in this boot (reading backward: the first one seen)
+    for raw in read_backward(path):
+        if last_pre is None:
+            d = _json(raw)
+            if d is None:
+                continue
+            t = d.get("type")
+            if t == "cost-state":
+                exits.append(d)
+            elif t in TITLES and d.get(TITLES[t]):
+                titles.setdefault(t, d[TITLES[t]])
+            ts = _ts(d)
+            if ts is None:
+                continue
+            if ts > edge:                            # after the reboot: forget what we gathered
+                if ts < w["now_start"]:
+                    later = True
+                elif now_last is None:
+                    now_last = ts
+                exits.clear()
+                titles.clear()
+                continue
+            last_pre = dict(ts=ts, cwd=d.get("cwd"), entrypoint=d.get("entrypoint"))
+            starts.append(raw)
+            if not exits:
+                break
+            continue
+        # Walking back through the run that contains last_pre.
+        walked += 1
+        for kind in TITLES:
+            if kind not in titles and f'"{kind}"'.encode() in raw:
+                d = _json(raw)
+                if d and d.get("type") == kind and d.get(TITLES[kind]):
+                    titles[kind] = d[TITLES[kind]]
+        if b'"cost-state"' in raw:
+            d = _json(raw)
+            if d and d.get("type") == "cost-state":
+                prev = d
+                break
+        if b'"timestamp"' in raw:
+            starts.append(raw)
+        if not reopened and (len(titles) == 3 or walked > 3000):
+            break
+
+    if last_pre is None or last_pre.get("entrypoint") not in (None, "cli"):
+        return None                                  # nothing then, or a `claude -p` / SDK run
+    if exits:
+        if not w["clean"]:
+            return None                              # exited normally before a crash: closed
+        if not reopened:
+            exit_at = mtime                          # the exit records were the last write
+        else:
+            cur = max(exits, key=lambda d: d.get("totalDuration") or 0)
+            run_start = None
+            for raw in reversed(starts):             # earliest line of the run first
+                d = _json(raw)
+                if d and _ts(d):
+                    run_start = _ts(d)
+                    break
+            try:
+                if prev and prev.get("startTime") == cur["startTime"] and run_start:
+                    exit_at = run_start + (cur["totalDuration"] - prev["totalDuration"]) / 1000
+                else:
+                    exit_at = (cur["startTime"] + cur["totalDuration"]) / 1000
+            except (KeyError, TypeError):
+                return None
+        if exit_at < w["shutdown"] - (SLACK if not reopened else 120):
+            return None                              # you closed it before the end
+        status = "confirmed"
+    elif last_pre["ts"] >= w["start"]:
+        status = "unconfirmed"                       # active then, never exited cleanly
+    else:
+        return None
+    sid = os.path.basename(path)[:-6]
+    cwd = claude_launch_dir(path, last_pre.get("cwd"))
+    title = titles.get("custom-title") or titles.get("ai-title") or titles.get("last-prompt")
+    why = ["exit not recorded; was active during that boot"] if status == "unconfirmed" else []
+    return dict(tool="claude", id=sid, cwd=cwd, status=status, title=title, last=last_pre["ts"],
+                cmd=f"claude --resume {sid}", why=why + since_notes(later, now_last))
+
+
+CLOSERS = ("/exit", "/quit", "/clear", "/reset", "/new")
+
+
+def claude_closes():
+    """sessionId -> times you typed a command that ends the session in that
+    process (/exit, /quit, /clear...), from Claude's own prompt history."""
+    closes = collections.defaultdict(list)
+    try:
+        with open(f"{HOME}/.claude/history.jsonl", "rb") as f:
+            for raw in f:
+                if b'"display":"/' not in raw:
+                    continue
+                d = _json(raw)
+                cmd = (d or {}).get("display", "").strip().split(" ")[0]
+                if cmd in CLOSERS and d.get("sessionId") and d.get("timestamp"):
+                    closes[d["sessionId"]].append(d["timestamp"] / 1000)
+    except OSError:
+        pass
+    return closes
+
+
+def scan_claude(w):
+    found, closes = [], claude_closes()
+    for path in glob.glob(f"{CLAUDE_PROJECTS}/*/*.jsonl"):
+        if not UUID.fullmatch(os.path.basename(path)[:-6]):
+            continue
+        try:
+            if os.path.getmtime(path) < w["start"]:
+                continue                             # untouched since before that boot began
+            r = scan_claude_transcript(path, w)
+        except OSError:
+            continue
+        if r and r["status"] == "unconfirmed" and any(
+                r["last"] - 1 <= c <= w["end"] + SLACK for c in closes.get(r["id"], ())):
+            continue                                 # you /quit or /clear-ed it then
+        if r:
+            found.append(r)
+    return found
+
+
+def claude_open_now():
+    """sessionId -> pid for Claude sessions running right now."""
+    live = {}
+    for f in glob.glob(f"{CLAUDE_LIVE}/*.json"):
+        try:
+            with open(f) as fh:
+                d = json.load(fh)
+            with open(f"/proc/{d['pid']}/stat") as fh:
+                start = fh.read().rsplit(")", 1)[1].split()[19]
+        except (OSError, ValueError, KeyError, IndexError):
+            continue
+        if str(d.get("procStart", start)) == start:  # same process, not a reused pid
+            live[d.get("sessionId")] = d["pid"]
+    return live
+
+
+# ------------------------------------------------------------------ Codex ---
+
+def codex_resume(tid):
+    # This batch has one upgrade decision. Leave normal Codex launches alone.
+    return f"codex -c check_for_update_on_startup=false resume {shlex.quote(tid)}"
+
+
+def codex_version(*args):
+    """Read stable release numbers from codex --version or npm view."""
+    try:
+        result = subprocess.run(args, cwd=HOME, capture_output=True, text=True,
+                                check=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = re.fullmatch(r"(?:codex-cli )?(\d+\.\d+\.\d+)", result.stdout.strip())
+    return match[1] if match else None
+
+
+def offer_codex_update():
+    installed = codex_version("codex", "--version")
+    if not installed:
+        die("cannot verify the installed Codex version. No sessions opened.")
+    latest = codex_version("npm", "view", "@openai/codex@latest", "version",
+                           "--prefer-online", "--fetch-retries=0", "--fetch-timeout=5000")
+    if not latest:
+        require_wan()  # The registry lookup may have failed because the link dropped.
+        print(f"Cannot check npm for updates. Using installed Codex {installed}.", file=sys.stderr)
+        return
+    if tuple(map(int, latest.split("."))) <= tuple(map(int, installed.split("."))):
+        return
+
+    print(f"Codex {installed} → {latest} available (npm install -g @openai/codex@{latest}).")
+    if not sys.stdin.isatty():
+        die("rerun in a terminal to choose whether to update. No sessions opened.")
+    while True:
+        try:
+            answer = input("Update once before restoring? [y]es, [s]kip for this batch, [q]uit: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            die("canceled. No sessions opened.")
+        if answer in ("q", "quit"):
+            sys.exit(0)
+        if answer in ("s", "skip"):
+            require_wan()
+            return
+        if answer in ("y", "yes"):
+            break
+    try:
+        subprocess.run(["npm", "install", "-g", f"@openai/codex@{latest}"], cwd=HOME, check=True)
+    except (OSError, subprocess.CalledProcessError, KeyboardInterrupt) as exc:
+        die(f"Codex upgrade failed ({exc}). No sessions opened. Rerun after fixing the upgrade.")
+    if codex_version("codex", "--version") != latest:
+        die(f"expected Codex {latest} after upgrade. Check your PATH. No sessions opened.")
+    require_wan()
+
+
+def db_copy(name, dest):
+    """Copy a live sqlite db (+WAL) and open the copy.  Retried if Codex
+    checkpointed mid-copy, which would make the pair inconsistent."""
+    src = f"{CODEX}/{name}"
+
+    def sig():
+        st = os.stat(src)
+        try:
+            with open(src + "-wal", "rb") as fh:
+                hdr = fh.read(32)
+        except FileNotFoundError:
+            hdr = b""
+        return st.st_mtime_ns, st.st_size, hdr
+
+    for _ in range(6):
+        before = sig()
+        for suf in ("", "-wal"):
+            if os.path.exists(src + suf):
+                shutil.copyfile(src + suf, f"{dest}/{name}{suf}")
+        if sig() == before:
+            return sqlite3.connect(f"{dest}/{name}")
+        time.sleep(0.5)
+    die(f"{src} kept changing while being copied; try again")
+
+
+def scan_codex(w, tmp):
+    if not os.path.exists(f"{CODEX}/logs_2.sqlite"):
+        return [], [], None
+    logs, state = db_copy("logs_2.sqlite", tmp), db_copy("state_5.sqlite", tmp)
+    edge = w["end"] + SLACK
+    horizon = logs.execute("select min(ts) from logs").fetchone()[0]
+
+    def meta(tid):
+        return state.execute(
+            "select source, thread_source, cwd, coalesce(nullif(name,''), nullif(title,''), first_user_message),"
+            " rollout_path, updated_at from threads where id=?", (tid,)).fetchone()
+
+    def interactive(m):
+        return m and not m[0].startswith("{") and m[0] != "exec" and (m[1] or "user") == "user"
+
+    def later(tid):          # used after that boot ended: in a skipped boot, or in this one
+        now_last = logs.execute("select max(ts) from logs where thread_id=? and ts >= ?",
+                                (tid, w["now_start"])).fetchone()[0]
+        return since_notes(logs.execute("select 1 from logs where thread_id=? and ts > ? and ts < ? limit 1",
+                                        (tid, edge, w["now_start"])).fetchone(), now_last)
+
+    alive = [r[0] for r in logs.execute(
+        "select distinct process_uuid from logs where ts between ? and ?",
+        (w["shutdown"] - CODEX_ALIVE, edge))]
+    found, orphans = [], []
+    for pu in alive:
+        rows = logs.execute(
+            "select thread_id, max(ts) from logs where ts between ? and ? and process_uuid=?"
+            " and thread_id is not null group by thread_id order by 2 desc",
+            (w["start"], edge, pu)).fetchall()
+        metas = [(tid, ts, meta(tid)) for tid, ts in rows]
+        top = next(((tid, ts, m) for tid, ts, m in metas if interactive(m)), None)
+        if top:
+            tid, ts, m = top
+            found.append(dict(tool="codex", id=tid, cwd=m[2], status="confirmed", title=m[3],
+                              last=max(ts, m[5] or 0), cmd=codex_resume(tid), why=later(tid),
+                              gone=not os.path.exists(m[4])))
+        elif metas and all(m and m[0] == "exec" for _, _, m in metas):
+            continue                                 # `codex exec`, not a TUI
+        else:
+            first = logs.execute("select min(ts) from logs where process_uuid=?", (pu,)).fetchone()[0]
+            ver = "?"
+            for (body,) in logs.execute(
+                    "select feedback_log_body from logs where process_uuid=? and feedback_log_body"
+                    " like '%client_version=%' order by ts desc limit 20", (pu,)):
+                m = re.search(r'client_version="?(\d+\.\d+[\w.+-]*)', body or "")
+                if m:
+                    ver = m.group(1)
+                    break
+            orphans.append(dict(pid=pu.split(":")[1], first=first, version=ver))
+
+    if orphans:     # threads that may have been in those processes: no record of a holder
+        alive_set, have = set(alive), {f["id"] for f in found}
+        for tid, cwd, title, rp, upd in state.execute(
+                "select id, cwd, coalesce(nullif(name,''), nullif(title,''), first_user_message),"
+                " rollout_path, updated_at from threads where source not like '{%' and source != 'exec'"
+                " and coalesce(thread_source,'user')='user' and archived=0 and updated_at between ? and ?"
+                " order by updated_at desc", (w["start"], w["shutdown"])):
+            if tid in have:
+                continue
+            holders = {r[0] for r in logs.execute(
+                "select distinct process_uuid from logs where thread_id=? and ts <= ?", (tid, edge))}
+            if holders and not holders & alive_set:
+                continue                             # its process is known to have exited earlier
+            found.append(dict(tool="codex", id=tid, cwd=cwd, status="unconfirmed", title=title,
+                              last=upd, cmd=codex_resume(tid), gone=not os.path.exists(rp),
+                              why=["might be one of the unidentified Codex processes"] + later(tid)))
+    return found, orphans, horizon
+
+
+def codex_open_now():
+    """thread id -> pid for Codex threads held open right now (writer lock fds)."""
+    live = {}
+    for p in os.listdir("/proc"):
+        if not p.isdigit():
+            continue
+        try:
+            with open(f"/proc/{p}/comm") as fh:
+                if fh.read().strip() != "codex":
+                    continue
+            for fd in os.listdir(f"/proc/{p}/fd"):
+                target = os.readlink(f"/proc/{p}/fd/{fd}")
+                if "/.codex/thread-writer-locks/" in target:
+                    m = UUID.search(os.path.basename(target))
+                    if m:
+                        live[m.group(0)] = int(p)
+        except OSError:
+            continue
+    return live
+
+
+# -------------------------------------------------------------------- agy ---
+
+AGY_LOG_NAME = re.compile(r"cli-(\d{8})_(\d{6})\.log$")
+GLOG = re.compile(rb"^[IWEF](\d\d)(\d\d) (\d\d):(\d\d):(\d\d)\.\d+ ")
+AGY_CONV = re.compile(rb"(?:Starting conversation update stream for|Created conversation|Streaming conversation) ("
+                      + UUID.pattern.encode() + rb")")
+AGY_WORKSPACE = b"Initializing CLI store manager for workspace "
+
+
+def agy_log_start(path):
+    m = AGY_LOG_NAME.search(path)
+    try:
+        return time.mktime(time.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S")) if m else None
+    except ValueError:
+        return None
+
+
+def scan_agy_log(path, start):
+    """One agy process, from its own log: workspace, the conversation it had
+    last, the time of its last line, and when it logged its exit (if it did).
+    glog lines carry month/day but no year; the year comes from the file name."""
+    t0 = time.localtime(start)
+    info = dict(path=path, start=start, last=None, exit=None, cwd=None, conv=None)
+    with open(path, "rb") as f:
+        for raw in f:
+            m = GLOG.match(raw)
+            if not m:
+                continue
+            mo, d, hh, mm, ss = map(int, m.groups())
+            try:
+                ts = time.mktime((t0.tm_year + (mo < t0.tm_mon), mo, d, hh, mm, ss, 0, 0, -1))
+            except (OverflowError, ValueError):
+                continue
+            info["last"] = ts
+            if b"CLI program exited" in raw:
+                info["exit"] = info["exit"] or ts
+            elif AGY_WORKSPACE in raw:
+                info["cwd"] = info["cwd"] or raw.split(AGY_WORKSPACE, 1)[1].strip().decode(errors="replace")
+            elif b"onversation" in raw:
+                c = AGY_CONV.search(raw)
+                if c:
+                    info["conv"] = c.group(1).decode()
+    return info
+
+
+def agy_history():
+    """From agy's prompt history: conversationId -> times you typed /quit or
+    /exit, and -> (last prompt, its workspace)."""
+    closes, prompts = collections.defaultdict(list), {}
+    try:
+        with open(f"{AGY}/history.jsonl", "rb") as f:
+            for raw in f:
+                d = _json(raw)
+                cid, ts = (d or {}).get("conversationId"), (d or {}).get("timestamp")
+                if not cid or not isinstance(ts, (int, float)):
+                    continue
+                text = (d.get("display") or "").strip()
+                if text.split(" ")[0] in ("/quit", "/exit"):
+                    closes[cid].append(ts / 1000)
+                elif not text.startswith("/"):
+                    prompts[cid] = (text, d.get("workspace"))
+    except OSError:
+        pass
+    return closes, prompts
+
+
+def agy_title(cid, prompts):
+    try:
+        with open(f"{AGY}/annotations/{cid}.pbtxt", "rb") as fh:
+            m = re.search(rb'title:\s*"((?:[^"\\]|\\.)*)"', fh.read())
+        if m and m.group(1):                         # text-proto escapes: \" \\ \n \303\251 ...
+            return codecs.escape_decode(m.group(1))[0].decode("utf-8", "replace")
+    except (OSError, ValueError):
+        pass
+    return (prompts.get(cid) or (None,))[0]
+
+
+def scan_agy(w):
+    logs = []
+    for path in glob.glob(f"{AGY}/log/cli-*.log"):
+        start = agy_log_start(path)
+        try:
+            if start is None or start < w["start"] - SLACK or os.path.getmtime(path) < w["start"]:
+                continue                             # a process from before that boot began
+            logs.append(scan_agy_log(path, start))
+        except OSError:
+            continue
+    if not logs:
+        return []
+    edge = w["end"] + SLACK
+    closes, prompts = agy_history()
+    found = {}
+    for info in sorted(logs, key=lambda l: l["start"]):
+        cid = info["conv"]
+        if info["start"] > edge or not cid or info["last"] is None:
+            continue                                 # a later process, or one that never opened a conversation
+        if info["exit"] is not None:
+            if info["exit"] < w["shutdown"] - SLACK:
+                continue                             # you closed it before the end
+            if any(info["exit"] - 10 <= c <= info["exit"] + 1 for c in closes.get(cid, ())):
+                continue                             # you /quit it just as the machine went down
+        elif info["last"] < w["shutdown"] - AGY_ALIVE:
+            continue                                 # went silent well before the end: died then
+        later = any(l["conv"] == cid and edge < l["start"] < w["now_start"] for l in logs)
+        now = [l["last"] for l in logs if l["conv"] == cid and l["start"] >= w["now_start"] and l["last"]]
+        cwd = info["cwd"] or (prompts.get(cid) or (None, None))[1]
+        found[cid] = dict(tool="agy", id=cid, cwd=cwd, status="confirmed", title=agy_title(cid, prompts),
+                          last=info["last"], cmd=f"agy --conversation {cid}",
+                          gone=not os.path.exists(f"{AGY}/conversations/{cid}.db"),
+                          why=since_notes(later, max(now) if now else None))
+    return list(found.values())
+
+
+def agy_open_now():
+    """conversation id -> pid for agy processes running right now: they hold
+    presence/<id>.lock and their own log file open."""
+    live = {}
+    for p in os.listdir("/proc"):
+        if not p.isdigit():
+            continue
+        try:
+            for fd in os.listdir(f"/proc/{p}/fd"):
+                target = os.readlink(f"/proc/{p}/fd/{fd}")
+                if not target.startswith(AGY + "/"):
+                    continue
+                if "/presence/" in target:
+                    m = UUID.search(os.path.basename(target))
+                    if m:
+                        live[m.group(0)] = int(p)
+                elif "/log/cli-" in target and agy_log_start(target):
+                    cid = scan_agy_log(target, agy_log_start(target))["conv"]
+                    if cid:
+                        live.setdefault(cid, int(p))
+        except OSError:
+            continue
+    return live
+
+
+# ------------------------------------------------------------ WAN precheck ---
+
+def require_wan():
+    """Check once per batch. A captive portal's redirect or login page won't count."""
+    for host in ("cp.cloudflare.com", "connectivitycheck.gstatic.com"):
+        try:
+            result = subprocess.run(
+                ["curl", "-q", "--silent", "--max-time", "4", "--output", os.devnull,
+                 "--write-out", "%{http_code}", f"https://{host}/generate_204"],
+                capture_output=True, timeout=5)
+        except subprocess.TimeoutExpired:
+            continue
+        except OSError as exc:
+            die(f"cannot run curl to check internet access ({exc}). No sessions opened.")
+        if result.returncode == 0 and result.stdout == b"204":
+            return
+    die("could not verify internet access. No sessions opened. "
+        "Check your WAN connection and rerun the same command.")
+
+
+# ---------------------------------------------------------------- WezTerm ---
+
+def spawn(item, w):
+    banner = (f"[ai-restore] {item['tool']} {item['id']} -- open when the machine went down at "
+              f"{fmt(w['shutdown'], True)}")
+    # Use a private Bash startup file via a pipe. Load existing history before
+    # seeding this window's retry, without racing other windows via HISTFILE.
+    cmd = item["cmd"]
+    startup = f""". ~/.bashrc
+history -r
+history -s {shlex.quote(cmd)}
+printf '%s\\n' {shlex.quote(banner)}
+{cmd}
+printf '%s\\n' '[ai-restore] Press Up then Enter to resume this session again.'
+"""
+    shell = 'exec bash --rcfile <(printf "%s" "$1") -i'
+    argv = ["--cwd", item["cwd"], "--", "bash", "-c", shell, "ai-restore", startup]
+    r = subprocess.run(["wezterm", "cli", "spawn", "--new-window", *argv], capture_output=True, text=True)
+    if r.returncode == 0:
+        return f"pane {r.stdout.strip()}"
+    subprocess.Popen(["wezterm", "start", *argv], start_new_session=True,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return "new WezTerm process"
+
+
+# ------------------------------------------------------------------- main ---
+
+def parse_choice(text, n):
+    picked = []
+    for tok in text.replace(",", " ").split():
+        a, _, b = tok.partition("-")
+        if not a.isdigit() or (b and not b.isdigit()):
+            return None
+        lo, hi = int(a), int(b or a)
+        if not 1 <= lo <= hi <= n:
+            return None
+        picked += [i for i in range(lo, hi + 1) if i not in picked]
+    return picked
+
+
+def scan(w):
+    with tempfile.TemporaryDirectory(prefix="ai-restore-", dir=os.environ.get("XDG_RUNTIME_DIR")) as tmp:
+        codex, orphans, horizon = scan_codex(w, tmp)
+    return scan_claude(w) + codex + scan_agy(w), orphans, horizon
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("-n", "--dry-run", action="store_true", help="list only, open nothing")
+    ap.add_argument("-y", "--yes", action="store_true", help="select confirmed sessions without asking (Codex upgrades still ask)")
+    ap.add_argument("--boot", type=int, help="exactly this past boot's end (-1 = the last one); default: the"
+                    " most recent boot that ended with sessions open")
+    a = ap.parse_args()
+
+    boots = list_boots()
+    if a.boot is not None:
+        w = boot_window(boots, a.boot)
+        items, orphans, horizon = scan(w)
+    else:
+        tried = sorted((i for i in boots if i < 0), reverse=True)[:MAX_STEP_BACK]
+        if not tried:
+            die("the journal has no earlier boot")
+        for idx in tried:
+            w = boot_window(boots, idx)
+            items, orphans, horizon = scan(w)
+            if items or orphans:
+                break
+            print(f"Boot {idx} ended {fmt(w['shutdown'], True)} after {span(w['end'] - w['start'])}:"
+                  f" nothing was open then.")
+        else:
+            print("\nNo Claude, Codex or agy sessions were open at the end of any of those boots.")
+            if horizon and w["shutdown"] < horizon:
+                print(f"(Codex's log only reaches back to {fmt(horizon)}, so older Codex sessions can't be seen.)")
+            if min(boots) < tried[-1]:
+                print(f"Older boots go back to {min(boots)}: try --boot.")
+            return
+    live_checks = {"claude": claude_open_now, "codex": codex_open_now, "agy": agy_open_now}
+    open_now = {}
+    for check in live_checks.values():
+        open_now.update(check())
+
+    print(f"Boot {w['index']} ended {fmt(w['shutdown'], True)}: {w['how']}.")
+    if not w["clean"]:
+        print("  Without a clean shutdown Claude leaves no exit records, so its sessions are all 'unconfirmed'.")
+    if horizon and w["shutdown"] < horizon:
+        print(f"  Codex's log only reaches back to {fmt(horizon)}, so Codex sessions open then can't be seen.")
+    again = [i for i in items if i["id"] in open_now]
+    todo = [i for i in items if i["id"] not in open_now]
+    todo.sort(key=lambda i: (i["status"] != "confirmed", i["tool"], -(i["last"] or 0)))
+    for i in todo:
+        i["ok"] = bool(i["cwd"]) and os.path.isdir(i["cwd"]) and not i.get("gone")
+        i["default"] = i["status"] == "confirmed" and i["ok"]
+
+    if not todo and not again:
+        print("\nNo Claude, Codex or agy sessions were open then.")
+    if todo:
+        print("\nOpen when it went down:\n")
+        for n, i in enumerate(todo, 1):
+            mark = "  " if i["status"] == "confirmed" else "? "
+            print(f" {mark}{n:>2}  {i['tool']:<6} {i['id'][:8]}  {tilde(i['cwd']):<36} "
+                  f"{fmt(i['last']) if i['last'] else '':<11}  {one_line(i['title'], 50)}")
+            notes = list(i["why"])
+            if not i["ok"]:
+                notes.append("directory or conversation file no longer exists")
+            if notes:
+                print(f"{'':26}({'; '.join(notes)})")
+    if again:
+        print("\nAlready running again now (left alone):")
+        for i in again:
+            print(f"      {i['tool']:<6} {i['id'][:8]}  {tilde(i['cwd']):<36} pid {open_now[i['id']]:<8} "
+                  f"{one_line(i['title'], 44)}")
+    if orphans:
+        print(f"\n{len(orphans)} more Codex process(es) were running, but Codex's log doesn't say which"
+              f" conversation they had\n(its log keeps a rolling window, now from {fmt(horizon)}):")
+        for o in orphans:
+            print(f"      pid {o['pid']}, Codex {o['version']}, running since before {fmt(o['first'])}")
+        if any(i["tool"] == "codex" and i["status"] == "unconfirmed" for i in items):
+            print("  Candidates are marked '?' above; `codex resume --all` shows every conversation.")
+        else:
+            print("  Every other conversation used during that boot is accounted for, so it sat at an empty"
+                  " prompt or\n  on an older conversation it never used; `codex resume --all` shows every"
+                  " conversation.")
+
+    default = [n for n, i in enumerate(todo, 1) if i["default"]]
+    if a.dry_run or not todo:
+        return
+    if a.yes:
+        picked = default
+    elif not sys.stdin.isatty():
+        print("\n(not a terminal: re-run with -y to open the confirmed ones)")
+        return
+    else:
+        dflt = " ".join(map(str, default)) or "none"
+        while True:
+            ans = input(f"\nOpen which? Enter = {dflt}, or numbers like '1 3-4', q = quit: ").strip().lower()
+            if ans in ("q", "n", "no", "quit"):
+                return
+            picked = default if not ans else parse_choice(ans, len(todo))
+            if picked is not None:
+                break
+            print("  ?")
+    tools = {todo[n - 1]["tool"] for n in picked if todo[n - 1]["ok"]}
+    if tools:
+        require_wan()
+    if "codex" in tools:
+        offer_codex_update()
+    # Any selected session may have reopened while the user decided or npm ran.
+    for tool in tools:
+        open_now.update(live_checks[tool]())
+    for n in picked:
+        i = todo[n - 1]
+        if i["id"] in open_now:
+            print(f"  skip {n}: already running")
+            continue
+        if not i["ok"]:
+            print(f"  skip {n}: {tilde(i['cwd'])} or its conversation file is gone")
+            continue
+        print(f"  {n}: {i['cmd']}  in {tilde(i['cwd'])}  -> {spawn(i, w)}")
+
+
+if __name__ == "__main__":
+    main()
